@@ -1,0 +1,49 @@
+name: build-iosatest
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          sw_vers
+
+      - name: Build unsigned IPA (arm64)
+        run: |
+          set -euo pipefail
+          APP=IOSATest
+          rm -rf build
+          mkdir -p "build/Payload/$APP.app"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isysroot "$SDK" \
+            -fobjc-arc -O2 -Wall \
+            -framework UIKit -framework Foundation -framework CoreFoundation \
+            app/main.m -o "build/Payload/$APP.app/$APP"
+          cp app/Info.plist "build/Payload/$APP.app/Info.plist"
+          plutil -lint "build/Payload/$APP.app/Info.plist"
+          file "build/Payload/$APP.app/$APP"
+          otool -L "build/Payload/$APP.app/$APP" || true
+          ls -l "build/Payload/$APP.app"
+          (cd build && zip -qry ../IOSATest-unsigned.ipa Payload)
+          ls -l IOSATest-unsigned.ipa
+          unzip -l IOSATest-unsigned.ipa
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: IOSATest-unsigned-ipa
+          path: IOSATest-unsigned.ipa
+          if-no-files-found: error
