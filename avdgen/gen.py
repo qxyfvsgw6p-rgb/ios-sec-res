@@ -1,0 +1,86 @@
+"""Generate HEVC/VP9/AV1 test streams for AVD WebCodecs dynamic tests.
+
+Outputs docs/avd/streams.js: window.AVD_STREAMS = [{name, note, data(b64 Annex-B/IVF)}]
+Run on ubuntu (ffmpeg with libx265/libvpx).
+"""
+import base64
+import json
+import os
+import subprocess
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUTDIR = os.path.join(ROOT, "docs", "avd")
+os.makedirs(OUTDIR, exist_ok=True)
+
+HEVC = [
+    ("hevc_256_tiles_2x2", "256x256", "ctu=32:tiles=2x2"),
+    ("hevc_256_tiles_4x4", "256x256", "ctu=32:tiles=4x4"),
+    ("hevc_256_tiles_8x8", "256x256", "ctu=32:tiles=8x8"),
+    ("hevc_256_wpp", "256x256", "ctu=32:wpp=1"),
+    ("hevc_256_slices_8", "256x256", "ctu=32:slices=8"),
+    ("hevc_256_tiles_8x8_wpp", "256x256", "ctu=32:tiles=8x8:wpp=1"),
+    ("hevc_512_tiles_16x16", "512x512", "ctu=32:tiles=16x16"),
+    ("hevc_640x704_tiles_20x22", "640x704", "ctu=32:tiles=20x22"),
+    ("hevc_256_tiles_8x8_slices_2", "256x256", "ctu=32:tiles=8x8:slices=2"),
+]
+
+VP9 = [
+    ("vp9_256_t1", "256x256", "tile-columns=1:tile-rows=1"),
+    ("vp9_256_t2", "256x256", "tile-columns=2:tile-rows=2"),
+    ("vp9_512_t2", "512x512", "tile-columns=2:tile-rows=2"),
+]
+
+streams = []
+
+
+def run(cmd, timeout=120):
+    r = subprocess.run(cmd, capture_output=True, timeout=timeout)
+    return r.returncode, r.stderr.decode("utf-8", "replace")[-400:]
+
+
+tmp = tempfile.mkdtemp(prefix="avdgen_")
+for name, size, params in HEVC:
+    out = os.path.join(tmp, name + ".hevc")
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=%s:rate=1" % size,
+        "-frames:v", "1", "-pix_fmt", "yuv420p",
+        "-c:v", "libx265",
+        "-x265-params", "log-level=error:keyint=1:min-keyint=1:scenecut=0:bframes=0:repeat-headers=1:" + params,
+        "-f", "hevc", out,
+    ]
+    rc, err = run(cmd)
+    if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        data = open(out, "rb").read()
+        streams.append({"name": name, "family": "hevc", "note": "x265 %s %s" % (size, params),
+                        "data": base64.b64encode(data).decode()})
+        print("OK", name, len(data))
+    else:
+        print("FAIL", name, rc, err)
+
+for name, size, params in VP9:
+    out = os.path.join(tmp, name + ".ivf")
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=%s:rate=1" % size,
+        "-frames:v", "2", "-pix_fmt", "yuv420p",
+        "-c:v", "libvpx-vp9", "-cpu-used", "8", "-b:v", "0",
+        "-tile-columns", params.split(":")[0].split("=")[1],
+        "-tile-rows", params.split(":")[1].split("=")[1],
+        "-f", "ivf", out,
+    ]
+    rc, err = run(cmd)
+    if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        data = open(out, "rb").read()
+        streams.append({"name": name, "family": "vp9", "note": "vp9 %s %s" % (size, params),
+                        "data": base64.b64encode(data).decode()})
+        print("OK", name, len(data))
+    else:
+        print("FAIL", name, rc, err)
+
+with open(os.path.join(OUTDIR, "streams.js"), "w") as f:
+    f.write("window.AVD_STREAMS = ")
+    json.dump(streams, f)
+    f.write(";\n")
+print("streams", len(streams), "-> docs/avd/streams.js")

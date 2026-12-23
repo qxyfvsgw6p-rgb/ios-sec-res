@@ -1,0 +1,31 @@
+name: avdgen
+
+on:
+  push:
+    paths:
+      - 'avdgen/**'
+      - '.github/workflows/avdgen.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  gen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          ffmpeg -hide_banner -encoders 2>/dev/null | grep -E 'libx265|libvpx|libaom' || true
+      - name: Generate streams
+        run: python3 avdgen/gen.py
+      - name: Commit generated streams
+        run: |
+          git config user.name "avdgen"
+          git config user.email "avdgen@users.noreply.github.com"
+          git add docs/avd/streams.js
+          git commit -m "avdgen: update HEVC/VP9 test streams" || true
+          git push
