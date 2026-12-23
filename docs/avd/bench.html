@@ -61,7 +61,17 @@ function buildHvcc(vps,sps,pps){
   return {hvcc:new Uint8Array(hvcc), codec, profileIdc, level, compat};
 }
 function vclNals(ns){ return ns.filter(n => (n[0]>>1) < 32); }
-function hevcChunkData(ns){ const v=vclNals(ns); let len=0; for(const n of v) len+=4+n.length; const d=new Uint8Array(len); let o=0; for(const n of v){ d[o++]=(n.length>>>24)&255; d[o++]=(n.length>>>16)&255; d[o++]=(n.length>>>8)&255; d[o++]=n.length&255; d.set(n,o); o+=n.length; } return d; }
+function lenPrefixed(ns){ let len=0; for(const n of ns) len+=4+n.length; const d=new Uint8Array(len); let o=0; for(const n of ns){ d[o++]=(n.length>>>24)&255; d[o++]=(n.length>>>16)&255; d[o++]=(n.length>>>8)&255; d[o++]=n.length&255; d.set(n,o); o+=n.length; } return d; }
+function annexb(ns){ const parts=[]; for(const n of ns){ parts.push(0,0,0,1); for(const x of n) parts.push(x);} return new Uint8Array(parts); }
+function hevcChunkData(ns){ return lenPrefixed(vclNals(ns)); }
+function hvccVariant(base, profileIdc, compat, cons){
+  // rebuild hvcC with overridden PTL fields (compat 32-bit, cons 6 bytes)
+  const out=base.slice();
+  out[1]=(out[1]&0xE0)|(profileIdc&31);
+  out[2]=(compat>>>24)&255; out[3]=(compat>>>16)&255; out[4]=(compat>>>8)&255; out[5]=compat&255;
+  for(let i=0;i<6;i++) out[6+i]=cons[i]||0;
+  return out;
+}
 
 async function testHevc(s){
   const all=nals(b64(s.data));
@@ -69,27 +79,81 @@ async function testHevc(s){
   if(!vps||!sps||!pps) return {name:s.name, error:"missing VPS/SPS/PPS"};
   let built; try { built=buildHvcc(vps,sps,pps); } catch(e){ return {name:s.name,error:"hvcc "+e}; }
   // coded dims guess from name
-  const m=s.name.match(/(\d+)x(\d+)/); const W=m?+m[1]:256, H=m?+m[2]:256;
-  const cands=[built.codec,'hvc1.1.6.L93.B0','hvc1.1.6.L60.B0','hvc1.4.1.L30.B0','hvc1.4.1.L60.B0','hvc1.2.4.L93.B0'];
-  let chosen=null, sup=[];
-  for(const c of cands){
-    try { const r=await VideoDecoder.isConfigSupported({codec:c, description:built.hvcc, codedWidth:W, codedHeight:H}); sup.push(c+':'+r.supported); if(r.supported && !chosen) chosen=c; } catch(e){ sup.push(c+':EX'); }
+  const m=(s.note||'').match(/(\d+)x(\d+)/); const W=m?+m[1]:256, H=m?+m[2]:256;
+  const cands=['hvc1.4.1.L60.B0','hvc1.4.1.L30.B0','hvc1.4.1.L90.B0','hvc1.4.1.L93.B0','hvc1.1.6.L93.B0','hvc1.1.6.L60.B0'];
+  const vcl=vclNals(all), seivcl=all.filter(n=>{const t=n[0]>>1; return t<32||t===39||t===40;});
+  const hvccB=hvccVariant(built.hvcc,4,1,[0xB0,0,0,0,0,0]);
+  const strategies=[
+    {label:'hvcc+vcl', desc:built.hvcc, chunk:lenPrefixed(vcl), multi:true},
+    {label:'hvcc+sei', desc:built.hvcc, chunk:lenPrefixed(seivcl), multi:true},
+    {label:'hvccB+vcl', desc:hvccB, chunk:lenPrefixed(vcl), multi:true},
+    {label:'annexb+vcl', desc:null, chunk:annexb(all), multi:true},
+    {label:'annexb+sei', desc:null, chunk:annexb(seivcl), multi:true},
+  ];
+  let result=null, tried=[], sup=[];
+  for(const st of strategies){
+    for(const c of cands){
+      let supported=false;
+      try { const cfg={codec:c, codedWidth:W, codedHeight:H}; if(st.desc) cfg.description=st.desc; const r=await VideoDecoder.isConfigSupported(cfg); supported=r.supported; sup.push(st.label+'/'+c+':'+r.supported); } catch(e){ sup.push(st.label+'/'+c+':EX'); }
+      if(!supported) continue;
+      let outputs=0, err=null;
+      try {
+        const dec=new VideoDecoder({output:()=>{outputs++;}, error:(e)=>{err=String(e);}});
+        const cfg={codec:c, codedWidth:W, codedHeight:H}; if(st.desc) cfg.description=st.desc;
+        dec.configure(cfg);
+        if(s.name.indexOf('_2f')>=0){
+          vcl.forEach((n,i)=>dec.decode(new EncodedVideoChunk({type:i===0?'key':'delta', timestamp:i*1000, data:lenPrefixed([n])})));
+        } else {
+          dec.decode(new EncodedVideoChunk({type:'key', timestamp:0, data:st.chunk}));
+        }
+        await dec.flush(); dec.close();
+        tried.push(st.label+'/'+c+'='+outputs+(err?('/'+err):''));
+        if(outputs>0) return {name:s.name, ok:true, outputs, strategy:st.label, chosen:c, W, H, hvccCodec:built.codec, hvccHex:Array.from(built.hvcc.slice(0,24)).map(x=>x.toString(16).padStart(2,'0')).join(''), tried:sup};
+      } catch(e){ tried.push(st.label+'/'+c+'=EX:'+e); result={name:s.name, error:"decode "+e, strategy:st.label, chosen:c, W, H, tried:sup}; }
+    }
   }
-  if(!chosen) return {name:s.name, error:"no supported codec", hvcc:built.codec, tried:sup};
-  let outputs=0, err=null;
-  try {
-    const dec=new VideoDecoder({output:()=>{outputs++;}, error:(e)=>{err=String(e);}});
-    dec.configure({codec:chosen, description:built.hvcc, codedWidth:W, codedHeight:H, optimizeForLatency:true});
-    // group all VCL nals into one chunk (single frame streams)
-    dec.decode(new EncodedVideoChunk({type:'key', timestamp:0, data:hevcChunkData(all)}));
-    await dec.flush();
-    dec.close();
-    return {name:s.name, ok:outputs>0, outputs, chosen, hvccCodec:built.codec, tried:sup, err};
-  } catch(e){ return {name:s.name, error:"decode "+e, chosen, tried:sup}; }
+  return result||{name:s.name, error:"no combination", W, H, tried:sup, hvccHex:Array.from(built.hvcc.slice(0,24)).map(x=>x.toString(16).padStart(2,'0')).join('')};
+
+}
+
+function buildAvcc(sps,pps){
+  const a=[1,sps[1],sps[2],sps[3],0xFF,0xE1];
+  a.push((sps.length>>8)&255, sps.length&255); for(const x of sps) a.push(x);
+  a.push(1); a.push((pps.length>>8)&255, pps.length&255); for(const x of pps) a.push(x);
+  return new Uint8Array(a);
+}
+async function testAvc(s){
+  const all=nals(b64(s.data)); let sps=null,pps=null; const vcl=[];
+  for(const n of all){ const ty=n[0]&31; if(ty===7&&!sps)sps=n; else if(ty===8&&!pps)pps=n; else if(ty===5||ty===1)vcl.push(n); }
+  if(!sps||!pps) return {name:s.name,error:"missing SPS/PPS"};
+  const desc=buildAvcc(sps,pps);
+  const m=(s.note||'').match(/(\d+)x(\d+)/); const W=m?+m[1]:256,H=m?+m[2]:256;
+  const hex2=x=>x.toString(16).padStart(2,'0').toUpperCase();
+  const computed='avc1.'+hex2(sps[1])+hex2(sps[2])+hex2(sps[3]);
+  const cands=[computed,'avc1.42E01E','avc1.4D401E','avc1.64001E'];
+  let sup=[], result=null;
+  for(const c of cands){
+    let supported=false;
+    try{ const r=await VideoDecoder.isConfigSupported({codec:c,description:desc,codedWidth:W,codedHeight:H}); supported=r.supported; sup.push(c+':'+r.supported);}catch(e){sup.push(c+':EX');}
+    if(!supported) continue;
+    let outputs=0,err=null;
+    try{
+      const dec=new VideoDecoder({output:()=>{outputs++;},error:(e)=>{err=String(e);}});
+      dec.configure({codec:c,description:desc,codedWidth:W,codedHeight:H});
+      // one chunk per VCL NAL for multi-frame; single chunk for 1 frame
+      const oneFrame = s.name.indexOf('_2f')<0;
+      if(oneFrame){ dec.decode(new EncodedVideoChunk({type:'key',timestamp:0,data:lenPrefixed(vcl)})); }
+      else { vcl.forEach((n,i)=>dec.decode(new EncodedVideoChunk({type:(n[0]&31)===5?'key':'delta', timestamp:i*1000, data:lenPrefixed([n])}))); }
+      await dec.flush(); dec.close();
+      result={name:s.name, ok:outputs>0, outputs, chosen:c, computed, W, H, tried:sup, err};
+      if(outputs>0) return result;
+    }catch(e){ result={name:s.name,error:"decode "+e,chosen:c,computed,W,H,tried:sup}; }
+  }
+  return result||{name:s.name,error:"no supported codec",computed,tried:sup};
 }
 function parseIvf(a){ const hdr=32; const frames=[]; let o=hdr; while(o+12<=a.length){ const sz=(a[o]|(a[o+1]<<8)|(a[o+2]<<16)|(a[o+3]<<24))>>>0; if(o+12+sz>a.length) break; frames.push(a.slice(o+12,o+12+sz)); o+=12+sz; } return frames; }
 async function testVp9(s){
-  const a=b64(s.data); const frames=parseIvf(a); const m=s.name.match(/(\d+)x(\d+)/); const W=m?+m[1]:256, H=m?+m[2]:256;
+  const a=b64(s.data); const frames=parseIvf(a); const m=(s.note||'').match(/(\d+)x(\d+)/); const W=m?+m[1]:256, H=m?+m[2]:256;
   const cands=['vp09.00.10.08','vp09.00.31.08'];
   let chosen=null, sup=[];
   for(const c of cands){ try{ const r=await VideoDecoder.isConfigSupported({codec:c,codedWidth:W,codedHeight:H}); sup.push(c+':'+r.supported); if(r.supported&&!chosen)chosen=c; }catch(e){sup.push(c+':EX');} }
@@ -107,7 +171,7 @@ async function main(){
   out.textContent=""; log("streams="+(window.AVD_STREAMS?window.AVD_STREAMS.length:"none")); post("START streams="+(window.AVD_STREAMS?window.AVD_STREAMS.length:0));
   if(!window.AVD_STREAMS) return;
   for(const s of window.AVD_STREAMS){
-    let r; try { r=(s.family==='vp9')?await testVp9(s):await testHevc(s); } catch(e){ r={name:s.name,error:String(e)}; }
+    let r; try { r=(s.family==='vp9')?await testVp9(s):(s.family==='avc'?await testAvc(s):await testHevc(s)); } catch(e){ r={name:s.name,error:String(e)}; }
     const line=JSON.stringify(r); log(line); post(line);
     await new Promise(r=>setTimeout(r,200));
   }

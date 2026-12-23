@@ -14,15 +14,24 @@ OUTDIR = os.path.join(ROOT, "docs", "avd")
 os.makedirs(OUTDIR, exist_ok=True)
 
 HEVC = [
-    ("hevc_256_tiles_2x2", "256x256", "ctu=32:tiles=2x2"),
-    ("hevc_256_tiles_4x4", "256x256", "ctu=32:tiles=4x4"),
-    ("hevc_256_tiles_8x8", "256x256", "ctu=32:tiles=8x8"),
-    ("hevc_256_wpp", "256x256", "ctu=32:wpp=1"),
-    ("hevc_256_slices_8", "256x256", "ctu=32:slices=8"),
-    ("hevc_256_tiles_8x8_wpp", "256x256", "ctu=32:tiles=8x8:wpp=1"),
-    ("hevc_512_tiles_16x16", "512x512", "ctu=32:tiles=16x16"),
-    ("hevc_640x704_tiles_20x22", "640x704", "ctu=32:tiles=20x22"),
-    ("hevc_256_tiles_8x8_slices_2", "256x256", "ctu=32:tiles=8x8:slices=2"),
+    ("hevc_256_tiles_2x2", "256x256", "ctu=32:tiles=2x2", 1),
+    ("hevc_256_tiles_4x4", "256x256", "ctu=32:tiles=4x4", 1),
+    ("hevc_256_tiles_8x8", "256x256", "ctu=32:tiles=8x8", 1),
+    ("hevc_256_wpp", "256x256", "ctu=32:wpp=1", 1),
+    ("hevc_256_slices_8", "256x256", "ctu=32:slices=8", 1),
+    ("hevc_256_tiles_8x8_wpp", "256x256", "ctu=32:tiles=8x8:wpp=1", 1),
+    ("hevc_512_tiles_16x16", "512x512", "ctu=32:tiles=16x16", 1),
+    ("hevc_640x704_tiles_20x22", "640x704", "ctu=32:tiles=20x22", 1),
+    ("hevc_256_tiles_8x8_slices_2", "256x256", "ctu=32:tiles=8x8:slices=2", 1),
+    ("hevc_256_main_2f", "256x256", "ctu=64:keyint=10:bframes=0", 2),
+    ("hevc_256_tiles_2x2_2f", "256x256", "ctu=32:tiles=2x2:keyint=10:bframes=0", 2),
+    ("hevc_256_tiles_8x8_2f", "256x256", "ctu=32:tiles=8x8:keyint=10:bframes=0", 2),
+    ("hevc_256_tiles_8x8_noinfo", "256x256", "ctu=32:tiles=8x8:no-info=1", 1),
+]
+
+AVC = [
+    ("avc_256", "256x256", 1),
+    ("avc_256_2f", "256x256", 2),
 ]
 
 VP9 = [
@@ -40,20 +49,39 @@ def run(cmd, timeout=120):
 
 
 tmp = tempfile.mkdtemp(prefix="avdgen_")
-for name, size, params in HEVC:
+for name, size, params, nframes in HEVC:
     out = os.path.join(tmp, name + ".hevc")
     cmd = [
         "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-        "-f", "lavfi", "-i", "testsrc2=size=%s:rate=1" % size,
-        "-frames:v", "1", "-pix_fmt", "yuv420p",
+        "-f", "lavfi", "-i", "testsrc2=size=%s:rate=2" % size,
+        "-frames:v", str(nframes), "-pix_fmt", "yuv420p",
         "-c:v", "libx265",
-        "-x265-params", "log-level=error:keyint=1:min-keyint=1:scenecut=0:bframes=0:repeat-headers=1:" + params,
+        "-x265-params", "log-level=error:min-keyint=1:scenecut=0:repeat-headers=1:" + params,
         "-f", "hevc", out,
     ]
     rc, err = run(cmd)
     if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
         data = open(out, "rb").read()
         streams.append({"name": name, "family": "hevc", "note": "x265 %s %s" % (size, params),
+                        "data": base64.b64encode(data).decode()})
+        print("OK", name, len(data))
+    else:
+        print("FAIL", name, rc, err)
+
+for name, size, nframes in AVC:
+    out = os.path.join(tmp, name + ".h264")
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=%s:rate=2" % size,
+        "-frames:v", str(nframes), "-pix_fmt", "yuv420p",
+        "-c:v", "libx264", "-profile:v", "baseline",
+        "-x264-params", "keyint=10:min-keyint=1:scenecut=0:repeat-headers=1",
+        "-f", "h264", out,
+    ]
+    rc, err = run(cmd)
+    if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        data = open(out, "rb").read()
+        streams.append({"name": name, "family": "avc", "note": "x264 %s" % size,
                         "data": base64.b64encode(data).decode()})
         print("OK", name, len(data))
     else:
