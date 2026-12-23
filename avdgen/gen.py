@@ -162,6 +162,21 @@ for name, size, params, nframes in HEVC:
     make_mp4("v_" + name, size, "hevc", params, nframes, "hvc1")
 for name, size, nframes in AVC:
     make_mp4("v_" + name, size, "avc", "", nframes, "avc1")
+# real tile streams (kvazaar): validity check + mux MP4 for <video>
+for name, size, opts in KV:
+    src = os.path.join(tmp, name + ".hevc")
+    if not os.path.exists(src):
+        print("KVMP4 SKIP", name, "no hevc")
+        continue
+    rc, err = run(["ffmpeg", "-v", "error", "-i", src, "-f", "null", "-"])
+    print("KVCHECK", name, "rc", rc, err[:120])
+    dst = os.path.join(MP4DIR, "v_" + name + ".mp4")
+    rc, err = run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", src, "-c", "copy", "-tag:v", "hvc1", "-movflags", "+faststart", dst])
+    if rc == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0:
+        videos.append({"name": "v_" + name, "size": size, "family": "hevc", "bytes": os.path.getsize(dst)})
+        print("KVMP4 OK", name, os.path.getsize(dst))
+    else:
+        print("KVMP4 FAIL", name, rc, err)
 with open(os.path.join(OUTDIR, "videos.js"), "w") as f:
     f.write("window.AVD_VIDEOS = ")
     json.dump(videos, f)
