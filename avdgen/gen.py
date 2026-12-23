@@ -34,6 +34,18 @@ AVC = [
     ("avc_256_2f", "256x256", 2),
 ]
 
+# Real HEVC tiles: x265 cannot encode tiles; use kvazaar (--tiles WxH).
+KV = [
+    ("hevc_kv_256_tiles_2x2", "256x256", ["--tiles", "2x2"]),
+    ("hevc_kv_256_tiles_2x2_slices", "256x256", ["--tiles", "2x2", "--slices", "tiles"]),
+    ("hevc_kv_256_tiles_4x4", "256x256", ["--tiles", "4x4"]),
+    ("hevc_kv_512_tiles_4x4", "512x512", ["--tiles", "4x4"]),
+    ("hevc_kv_512_tiles_8x8", "512x512", ["--tiles", "8x8"]),
+    ("hevc_kv_512_tiles_8x8_slices", "512x512", ["--tiles", "8x8", "--slices", "tiles"]),
+    ("hevc_kv_1024_tiles_16x16", "1024x1024", ["--tiles", "16x16"]),
+    ("hevc_kv_256_wpp", "256x256", ["--wpp"]),
+]
+
 VP9 = [
     ("vp9_256_t1", "256x256", "tile-columns=1:tile-rows=1"),
     ("vp9_256_t2", "256x256", "tile-columns=2:tile-rows=2"),
@@ -107,6 +119,24 @@ for name, size, params in VP9:
     else:
         print("FAIL", name, rc, err)
 
+
+
+# ---- real HEVC tiles via kvazaar ----
+for name, size, opts in KV:
+    w, h = size.split("x")
+    yuv = bytes([(i * 37) & 255 for i in range(int(w) * int(h) * 3 // 2)])
+    yuvp = os.path.join(tmp, name + ".yuv")
+    open(yuvp, "wb").write(yuv)
+    out = os.path.join(tmp, name + ".hevc")
+    cmd = ["kvazaar", "-i", yuvp, "--input-res", size, "-n", "1", "--preset", "ultrafast", "--qp", "30"] + opts + ["-o", out]
+    rc, err = run(cmd, timeout=180)
+    if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        data = open(out, "rb").read()
+        streams.append({"name": name, "family": "hevc", "note": "kvazaar %s %s" % (size, " ".join(opts)),
+                        "data": base64.b64encode(data).decode()})
+        print("OK", name, len(data))
+    else:
+        print("FAIL", name, rc, err)
 
 # ---- MP4 variants for <video> decode (Safari/VideoToolbox path) ----
 MP4DIR = os.path.join(OUTDIR, "mp4")
