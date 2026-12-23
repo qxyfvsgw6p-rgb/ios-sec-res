@@ -43,6 +43,10 @@ KV = [
     ("hevc_kv_512_tiles_8x8", "512x512", ["--tiles", "8x8"]),
     ("hevc_kv_512_tiles_8x8_slices", "512x512", ["--tiles", "8x8", "--slices", "tiles"]),
     ("hevc_kv_1024_tiles_16x16", "1024x1024", ["--tiles", "16x16"]),
+    ("hevc_kv_1024_tiles_8x8", "1024x1024", ["--tiles", "8x8"]),
+    ("hevc_kv_1024_tiles_8x8_slices", "1024x1024", ["--tiles", "8x8", "--slices", "tiles"]),
+    ("hevc_kv_2048_tiles_16x16", "2048x2048", ["--tiles", "16x16"]),
+    ("hevc_kv_2048_tiles_8x8", "2048x2048", ["--tiles", "8x8"]),
     ("hevc_kv_256_wpp", "256x256", ["--wpp"]),
 ]
 
