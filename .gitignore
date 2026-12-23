@@ -1,4 +1,3 @@
-build/
-*.ipa
-*.xcuserstate
-.DS_Store
+avdgen/__pycache__/
+*.pyc
+

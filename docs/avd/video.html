@@ -1,0 +1,39 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>AVD video bench</title>
+<style>body{background:#111;color:#ddd;font:13px monospace;padding:8px}pre{white-space:pre-wrap;word-break:break-all}video{width:64px;height:64px;margin:2px;background:#222}</style>
+</head><body>
+<h2>AVD &lt;video&gt; bench (HEVC/AVC via VideoToolbox)</h2>
+<pre id="out">loading videos.js ...</pre>
+<script src="videos.js"></script>
+<script>
+const out=document.getElementById('out');
+function log(s){ out.textContent += s+"\n"; }
+function post(s){ try{ fetch('/log',{method:'POST',body:s}); }catch(e){} }
+function testOne(v){
+  return new Promise(resolve=>{
+    const el=document.createElement('video');
+    el.muted=true; el.playsInline=true; el.preload='auto'; el.setAttribute('muted',''); el.setAttribute('playsinline','');
+    el.src='mp4/'+v.name+'.mp4';
+    document.body.appendChild(el);
+    let done=false;
+    const fin=(r)=>{ if(done) return; done=true; try{el.pause(); el.remove();}catch(e){} resolve(r); };
+    el.onloadeddata=()=>{ el.play().then(()=>setTimeout(()=>fin({name:v.name,ok:true,event:'loadeddata+played',rs:el.videoWidth+'x'+el.videoHeight}), 500)).catch(e=>fin({name:v.name,error:'play '+e})); };
+    el.onerror=()=>fin({name:v.name,error:'video-error '+(el.error?el.error.code+':'+el.error.message:'?')});
+    setTimeout(()=>fin({name:v.name,ok:false,error:'timeout'}), 8000);
+  });
+}
+async function main(){
+  out.textContent='';
+  post('VIDEO START n='+(window.AVD_VIDEOS?window.AVD_VIDEOS.length:0));
+  if(!window.AVD_VIDEOS) return;
+  for(const v of window.AVD_VIDEOS){
+    let r; try{ r=await testOne(v); }catch(e){ r={name:v.name,error:String(e)}; }
+    const line=JSON.stringify(r); log(line); post(line);
+    await new Promise(r=>setTimeout(r,150));
+  }
+  log('DONE'); post('DONE');
+}
+main();
+</script>
+</body></html>

@@ -107,6 +107,37 @@ for name, size, params in VP9:
     else:
         print("FAIL", name, rc, err)
 
+
+# ---- MP4 variants for <video> decode (Safari/VideoToolbox path) ----
+MP4DIR = os.path.join(OUTDIR, "mp4")
+os.makedirs(MP4DIR, exist_ok=True)
+videos = []
+
+def make_mp4(name, size, codec, params, nframes, tag):
+    out = os.path.join(MP4DIR, name + ".mp4")
+    if codec == "hevc":
+        vc = ["-c:v", "libx265", "-tag:v", tag, "-x265-params", "log-level=error:min-keyint=1:scenecut=0:repeat-headers=1:" + params]
+    else:
+        vc = ["-c:v", "libx264", "-profile:v", "baseline", "-tag:v", "avc1", "-x264-params", "keyint=10:min-keyint=1:scenecut=0:repeat-headers=1"]
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=%s:rate=2" % size,
+           "-frames:v", str(nframes), "-pix_fmt", "yuv420p"] + vc + ["-movflags", "+faststart", out]
+    rc, err = run(cmd)
+    if rc == 0 and os.path.exists(out) and os.path.getsize(out) > 0:
+        videos.append({"name": name, "size": size, "family": codec, "bytes": os.path.getsize(out)})
+        print("MP4 OK", name, os.path.getsize(out))
+    else:
+        print("MP4 FAIL", name, rc, err)
+
+for name, size, params, nframes in HEVC:
+    make_mp4("v_" + name, size, "hevc", params, nframes, "hvc1")
+for name, size, nframes in AVC:
+    make_mp4("v_" + name, size, "avc", "", nframes, "avc1")
+with open(os.path.join(OUTDIR, "videos.js"), "w") as f:
+    f.write("window.AVD_VIDEOS = ")
+    json.dump(videos, f)
+    f.write(";\n")
+print("videos", len(videos))
+
 with open(os.path.join(OUTDIR, "streams.js"), "w") as f:
     f.write("window.AVD_STREAMS = ")
     json.dump(streams, f)

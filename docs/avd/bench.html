@@ -87,6 +87,7 @@ async function testHevc(s){
     {label:'hvcc+vcl', desc:built.hvcc, chunk:lenPrefixed(vcl), multi:true},
     {label:'hvcc+sei', desc:built.hvcc, chunk:lenPrefixed(seivcl), multi:true},
     {label:'hvccB+vcl', desc:hvccB, chunk:lenPrefixed(vcl), multi:true},
+    {label:'hvccAB+vcl', desc:built.hvcc.buffer, chunk:lenPrefixed(vcl), multi:true},
     {label:'annexb+vcl', desc:null, chunk:annexb(all), multi:true},
     {label:'annexb+sei', desc:null, chunk:annexb(seivcl), multi:true},
   ];
@@ -126,7 +127,7 @@ async function testAvc(s){
   const all=nals(b64(s.data)); let sps=null,pps=null; const vcl=[];
   for(const n of all){ const ty=n[0]&31; if(ty===7&&!sps)sps=n; else if(ty===8&&!pps)pps=n; else if(ty===5||ty===1)vcl.push(n); }
   if(!sps||!pps) return {name:s.name,error:"missing SPS/PPS"};
-  const desc=buildAvcc(sps,pps);
+  const desc=buildAvcc(sps,pps).buffer;
   const m=(s.note||'').match(/(\d+)x(\d+)/); const W=m?+m[1]:256,H=m?+m[2]:256;
   const hex2=x=>x.toString(16).padStart(2,'0').toUpperCase();
   const computed='avc1.'+hex2(sps[1])+hex2(sps[2])+hex2(sps[3]);
