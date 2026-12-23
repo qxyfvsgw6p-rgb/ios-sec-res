@@ -18,10 +18,19 @@ to the unified log.
 
 ## Build (unsigned, arm64)
 
-`.github/workflows/build.yml` runs on `macos-latest` and produces an **unsigned** IPA artifact
+`.github/workflows/build.yml` runs on `macos-15-intel` (GitHub's arm64 macOS runners were
+capacity-constrained in late 2026) and produces an **unsigned** IPA artifact
 `IOSATest-unsigned-ipa` (compiled with `xcrun --sdk iphoneos clang`, no code signing).
 The app is intentionally unsigned in CI; the IPA is then signed on the host with the device
 owner's Apple ID (iLoader) and installed on the device.
+
+## WQ File Browser
+
+`filebrowser/` contains a separate, custom file-browser app that packages the worse_query
+sandbox escape. It supports browsing container categories, creating/editing files, copy/paste,
+export/share, rename and delete. See [filebrowser/README.md](filebrowser/README.md) for
+requirements (notably: install with iLoader or AltStore Classic so the App Group entitlement is
+preserved) and build details (`macos-15-intel` runner).
 
 ## Install (on device)
 

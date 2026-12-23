@@ -1,0 +1,487 @@
+// WQFileBrowser core.
+//
+// The worse_query access primitive and the fsgetpath/pathleak enumeration are
+// derived from worse_query/pathleak, Copyright (C) 2026 Taj C (forcequit),
+// licensed GPL-3.0. This file is part of WQFileBrowser (GPL-3.0); see LICENSE.
+// App Group detection and container-scanning design are informed by Regitela
+// (ichitaso, GPL-3.0).
+
+#import "WQCore.h"
+
+#import <CoreFoundation/CoreFoundation.h>
+#import <dlfcn.h>
+#import <dispatch/dispatch.h>
+#import <pthread.h>
+#import <limits.h>
+#import <stdint.h>
+#import <stdlib.h>
+#import <string.h>
+#import <unistd.h>
+#import <sys/fsgetpath.h>
+#import <sys/mount.h>
+#import <sys/stat.h>
+#import <sys/xattr.h>
+
+NSString * const WQErrorDomain = @"WQFileBrowserError";
+NSString * const WQDefaultAppGroup = @"group.com.iosaresearch.wqfilebrowser";
+
+typedef void *(*container_query_create_fn)(void);
+typedef void (*container_query_set_class_fn)(void *, uint64_t);
+typedef void (*container_query_set_group_identifiers_fn)(void *, void *);
+typedef void (*container_query_set_flags_fn)(void *, uint64_t);
+typedef void (*container_query_set_part_fn)(void *, uint64_t);
+typedef void *(*container_query_get_single_result_fn)(void *);
+typedef void (*container_query_free_fn)(void *);
+typedef char *(*container_copy_sandbox_token_fn)(void *);
+typedef int64_t (*sandbox_extension_consume_fn)(const char *);
+typedef int (*sandbox_extension_release_fn)(int64_t);
+typedef void *(*xpc_string_create_fn)(const char *);
+
+typedef void *(*sec_task_create_from_self_fn)(CFAllocatorRef);
+typedef CFTypeRef (*sec_task_copy_value_for_entitlement_fn)(void *, CFStringRef, CFErrorRef *);
+
+static pthread_mutex_t gAccessMutex = PTHREAD_MUTEX_INITIALIZER;
+
+static NSString *WQNormalizePath(NSString *path) {
+    if (path.length <= 1) return path;
+    NSString *result = path;
+    while (result.length > 1 && [result hasSuffix:@"/"]) {
+        result = [result substringToIndex:result.length - 1];
+    }
+    return result;
+}
+
+static void WQSetError(NSError * _Nullable * _Nullable error, WQErrorCode code, NSString *message) {
+    if (!error) return;
+    *error = [NSError errorWithDomain:WQErrorDomain
+                                 code:code
+                             userInfo:@{NSLocalizedDescriptionKey: message ?: @"未知错误"}];
+}
+
+static xpc_string_create_fn WQXPCStringCreate(void) {
+    static xpc_string_create_fn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *lib = dlopen("/usr/lib/system/libxpc.dylib", RTLD_NOW | RTLD_LOCAL);
+        if (lib) fn = (xpc_string_create_fn)dlsym(lib, "xpc_string_create");
+        if (!fn) fn = (xpc_string_create_fn)dlsym(RTLD_DEFAULT, "xpc_string_create");
+    });
+    return fn;
+}
+
+static sandbox_extension_consume_fn WQConsumeExtensionFunction(void) {
+    static sandbox_extension_consume_fn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (sandbox_extension_consume_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_consume");
+        if (!fn) {
+            void *lib = dlopen("/usr/lib/system/libsystem_sandbox.dylib", RTLD_NOW | RTLD_LOCAL);
+            if (lib) fn = (sandbox_extension_consume_fn)dlsym(lib, "sandbox_extension_consume");
+        }
+    });
+    return fn;
+}
+
+static sandbox_extension_release_fn WQReleaseExtensionFunction(void) {
+    static sandbox_extension_release_fn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (sandbox_extension_release_fn)dlsym(RTLD_DEFAULT, "sandbox_extension_release");
+        if (!fn) {
+            void *lib = dlopen("/usr/lib/system/libsystem_sandbox.dylib", RTLD_NOW | RTLD_LOCAL);
+            if (lib) fn = (sandbox_extension_release_fn)dlsym(lib, "sandbox_extension_release");
+        }
+    });
+    return fn;
+}
+
+static void WQCleanGroupCaches(NSString *group) {
+    if (group.length == 0) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *groupRoot = [fm containerURLForSecurityApplicationGroupIdentifier:group];
+    if (!groupRoot) return;
+    NSURL *library = [groupRoot URLByAppendingPathComponent:@"Library"];
+    [fm createDirectoryAtURL:library withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *caches = [groupRoot URLByAppendingPathComponent:@"Library/Caches"];
+    [fm removeItemAtURL:caches error:nil];
+    [fm createDirectoryAtURL:caches withIntermediateDirectories:YES attributes:nil error:nil];
+}
+
+static NSString *WQFindAccessibleGroup(void) {
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+
+    void *security = dlopen("/System/Library/Frameworks/Security.framework/Security", RTLD_NOW | RTLD_LOCAL);
+    if (security) {
+        sec_task_create_from_self_fn create_task =
+            (sec_task_create_from_self_fn)dlsym(security, "SecTaskCreateFromSelf");
+        sec_task_copy_value_for_entitlement_fn copy_value =
+            (sec_task_copy_value_for_entitlement_fn)dlsym(security, "SecTaskCopyValueForEntitlement");
+        if (create_task && copy_value) {
+            void *task = create_task(kCFAllocatorDefault);
+            if (task) {
+                CFTypeRef value = copy_value(task, CFSTR("com.apple.security.application-groups"), NULL);
+                if (value) {
+                    if (CFGetTypeID(value) == CFArrayGetTypeID()) {
+                        NSArray *groups = (__bridge NSArray *)value;
+                        for (id object in groups) {
+                            if ([object isKindOfClass:[NSString class]]) {
+                                [candidates addObject:object];
+                            }
+                        }
+                    }
+                    CFRelease(value);
+                }
+                CFRelease((CFTypeRef)task);
+            }
+        }
+        dlclose(security);
+    }
+
+    [candidates addObject:WQDefaultAppGroup];
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *group in candidates) {
+        if (group.length == 0) continue;
+        NSURL *url = [fm containerURLForSecurityApplicationGroupIdentifier:group];
+        if (url) {
+            NSLog(@"[WQFileBrowser] using app group %@ at %@", group, url.path);
+            return group;
+        }
+    }
+    NSLog(@"[WQFileBrowser] no usable app group (expected %@)", WQDefaultAppGroup);
+    return nil;
+}
+
+NSString *WQAccessibleGroup(void) {
+    static NSString *group = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        group = WQFindAccessibleGroup();
+    });
+    return group;
+}
+
+static NSString *WQAcquireErrorMessage(int64_t code, NSString *target) {
+    NSString *reason = nil;
+    switch (code) {
+        case -1:
+            reason = [NSString stringWithFormat:@"未检测到可用的 App Group。请用 iLoader 或 AltStore Classic 安装，并确认保留了 %@ entitlement。", WQDefaultAppGroup];
+            break;
+        case -2:
+            reason = @"无法解析 container manager / sandbox extension 私有函数（系统版本可能不匹配）。";
+            break;
+        case -3:
+            reason = @"container_query_create 失败。";
+            break;
+        case -4:
+            reason = @"无法在 App Group 的 Library/Caches 创建 symlink。";
+            break;
+        case -5:
+            reason = @"container manager 拒绝了查询（目标不是可识别的容器或当前系统已修复 worse_query）。";
+            break;
+        case -6:
+            reason = @"kernel 拒绝签发 sandbox extension（目标不可达或漏洞已修复）。";
+            break;
+        case -255:
+            reason = @"目标路径不存在或不可访问。";
+            break;
+        default:
+            reason = [NSString stringWithFormat:@"unknown error (%lld)", (long long)code];
+            break;
+    }
+    if (target.length > 0) {
+        return [NSString stringWithFormat:@"%@\n目标：%@", reason, target];
+    }
+    return reason;
+}
+
+static WQErrorCode WQErrorCodeForRawCode(int64_t code) {
+    switch (code) {
+        case -1: return WQErrorNoAppGroup;
+        case -2: return WQErrorUnsupported;
+        case -3: return WQErrorQueryCreate;
+        case -4: return WQErrorSymlink;
+        case -5: return WQErrorQueryRejected;
+        case -6: return WQErrorTokenRefused;
+        case -255: return WQErrorTargetMissing;
+        default: return WQErrorUnsupported;
+    }
+}
+
+static int64_t WQAcquireRaw(NSString *target, NSString *group) {
+    if (target.length == 0 || group.length == 0) return -1;
+
+    struct stat targetStat;
+    if (lstat(target.fileSystemRepresentation, &targetStat) != 0) {
+        return -255;
+    }
+
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *groupRoot = [fm containerURLForSecurityApplicationGroupIdentifier:group];
+    if (!groupRoot) return -1;
+    NSString *caches = [[groupRoot URLByAppendingPathComponent:@"Library/Caches"] path];
+
+    void *mgr = dlopen("/usr/lib/system/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!mgr) {
+        mgr = dlopen("/usr/lib/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+    }
+    if (!mgr) return -2;
+
+    container_query_create_fn query_create =
+        (container_query_create_fn)dlsym(mgr, "container_query_create");
+    container_query_set_class_fn query_set_class =
+        (container_query_set_class_fn)dlsym(mgr, "container_query_set_class");
+    container_query_set_group_identifiers_fn query_set_group_identifiers =
+        (container_query_set_group_identifiers_fn)dlsym(mgr, "container_query_set_group_identifiers");
+    container_query_set_flags_fn query_set_flags =
+        (container_query_set_flags_fn)dlsym(mgr, "container_query_operation_set_flags");
+    container_query_set_part_fn query_set_part =
+        (container_query_set_part_fn)dlsym(mgr, "container_query_operation_set_part");
+    container_query_get_single_result_fn query_get_single_result =
+        (container_query_get_single_result_fn)dlsym(mgr, "container_query_get_single_result");
+    container_query_free_fn query_free =
+        (container_query_free_fn)dlsym(mgr, "container_query_free");
+    container_copy_sandbox_token_fn copy_sandbox_token =
+        (container_copy_sandbox_token_fn)dlsym(mgr, "container_copy_sandbox_token");
+    xpc_string_create_fn xpc_string_create = WQXPCStringCreate();
+    sandbox_extension_consume_fn consume_extension = WQConsumeExtensionFunction();
+
+    if (!query_create || !query_set_class || !query_set_group_identifiers || !query_set_flags ||
+        !query_set_part || !query_get_single_result || !query_free || !copy_sandbox_token ||
+        !xpc_string_create || !consume_extension) {
+        dlclose(mgr);
+        return -2;
+    }
+
+    void *query = query_create();
+    if (!query) {
+        dlclose(mgr);
+        return -3;
+    }
+
+    query_set_class(query, 7); // app-group container class
+    void *identifier = xpc_string_create(group.UTF8String);
+    if (!identifier) {
+        query_free(query);
+        dlclose(mgr);
+        return -2;
+    }
+    query_set_group_identifiers(query, identifier);
+    query_set_part(query, 3); // Library/Caches part
+    query_set_flags(query, 0x0000008000000000ULL); // iOS 27 default
+
+    NSURL *library = [groupRoot URLByAppendingPathComponent:@"Library"];
+    [fm createDirectoryAtURL:library withIntermediateDirectories:YES attributes:nil error:nil];
+    [fm removeItemAtPath:caches error:nil];
+    if (![fm createSymbolicLinkAtPath:caches withDestinationPath:target error:nil]) {
+        query_free(query);
+        dlclose(mgr);
+        return -4;
+    }
+
+    void *result = query_get_single_result(query);
+    if (!result) {
+        query_free(query);
+        dlclose(mgr);
+        WQCleanGroupCaches(group);
+        return -5;
+    }
+
+    char *token = copy_sandbox_token(result);
+    if (!token) {
+        query_free(query);
+        dlclose(mgr);
+        WQCleanGroupCaches(group);
+        return -6;
+    }
+
+    int64_t handle = consume_extension(token);
+    free(token);
+    query_free(query);
+    dlclose(mgr);
+    WQCleanGroupCaches(group);
+
+    if (handle < 0) return -6;
+    return handle;
+}
+
+int64_t WQAcquireAccess(NSString *target, NSError * _Nullable * _Nullable error) {
+    if (target.length == 0) {
+        WQSetError(error, WQErrorTargetMissing, @"目标路径为空。");
+        return -255;
+    }
+    target = WQNormalizePath(target);
+
+    NSString *group = WQAccessibleGroup();
+    if (!group) {
+        NSString *message = WQAcquireErrorMessage(-1, target);
+        WQSetError(error, WQErrorNoAppGroup, message);
+        return -1;
+    }
+
+    pthread_mutex_lock(&gAccessMutex);
+    int64_t handle = WQAcquireRaw(target, group);
+    pthread_mutex_unlock(&gAccessMutex);
+
+    if (handle < 0) {
+        if (handle == -1) {
+            WQSetError(error, WQErrorNoAppGroup, WQAcquireErrorMessage(-1, target));
+        } else {
+            WQSetError(error, WQErrorCodeForRawCode(handle), WQAcquireErrorMessage(handle, target));
+        }
+        NSLog(@"[WQFileBrowser] acquire failed code=%lld target=%@", (long long)handle, target);
+    } else {
+        NSLog(@"[WQFileBrowser] acquired handle=%lld target=%@", (long long)handle, target);
+    }
+    return handle;
+}
+
+void WQReleaseAccess(int64_t handle) {
+    if (handle < 0) return;
+    sandbox_extension_release_fn release_extension = WQReleaseExtensionFunction();
+    if (release_extension) {
+        release_extension(handle);
+    }
+}
+
+uint64_t WQBaselineInode(void) {
+    NSString *tmp = NSTemporaryDirectory();
+    if (tmp.length == 0) return 0;
+    NSString *path = [tmp stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".wq-baseline-%@", [[NSUUID UUID] UUIDString]]];
+    NSData *data = [@"wq" dataUsingEncoding:NSUTF8StringEncoding];
+    if (![data writeToFile:path options:0 error:nil]) return 0;
+
+    struct stat st;
+    uint64_t inode = 0;
+    if (stat(path.fileSystemRepresentation, &st) == 0 && st.st_ino > 0) {
+        inode = (uint64_t)st.st_ino;
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    return inode;
+}
+
+NSArray<NSString *> *WQPathLeak(NSString *parent, uint64_t maxInode) {
+    if (parent.length == 0 || maxInode < 1) return nil;
+
+    NSString *dir = WQNormalizePath(parent);
+    struct statfs sfs;
+    if (statfs(dir.fileSystemRepresentation, &sfs) != 0) return nil;
+    fsid_t fsid = sfs.f_fsid;
+
+    char prefix[PATH_MAX];
+    if (![dir getFileSystemRepresentation:prefix maxLength:sizeof(prefix)]) return nil;
+    size_t prefixLength = strlen(prefix);
+    if (prefixLength == 1 && prefix[0] == '/') prefixLength = 0;
+
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+    char buffer[PATH_MAX];
+
+    for (uint64_t inode = 1; inode <= maxInode; inode++) {
+        ssize_t length = fsgetpath(buffer, sizeof(buffer), &fsid, inode);
+        if (length <= 0) continue;
+
+        if (strncmp(buffer, prefix, prefixLength) != 0) continue;
+        if (buffer[prefixLength] != '/') continue;
+        if (strchr(buffer + prefixLength + 1, '/') != NULL) continue;
+
+        NSString *path = [[NSFileManager defaultManager]
+            stringWithFileSystemRepresentation:buffer length:strlen(buffer)];
+        if (path.length > 0) [result addObject:path];
+    }
+    return result;
+}
+
+NSString *WQContainerIdentifierForPath(NSString *path) {
+    if (path.length == 0) return nil;
+    char buffer[1024];
+    memset(buffer, 0, sizeof(buffer));
+    ssize_t length = getxattr(path.fileSystemRepresentation,
+                              "com.apple.containermanager.identifier",
+                              buffer,
+                              sizeof(buffer) - 1,
+                              0,
+                              0);
+    if (length <= 0) return nil;
+    buffer[length] = '\0';
+
+    NSString *identifier = [NSString stringWithUTF8String:buffer];
+    if (!identifier) return nil;
+    identifier = [identifier stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return identifier.length > 0 ? identifier : nil;
+}
+
+NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
+    NSString *parent,
+    BOOL directlyListable,
+    NSError * _Nullable * _Nullable error) {
+
+    parent = WQNormalizePath(parent);
+    if (parent.length == 0) {
+        WQSetError(error, WQErrorScanFailed, @"容器父目录为空。");
+        return nil;
+    }
+
+    NSString *group = WQAccessibleGroup();
+    if (!group) {
+        WQSetError(error, WQErrorNoAppGroup, WQAcquireErrorMessage(-1, parent));
+        return nil;
+    }
+
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+
+    if (directlyListable) {
+        NSError *acquireError = nil;
+        int64_t handle = WQAcquireAccess(parent, &acquireError);
+        if (handle < 0) {
+            if (error) *error = acquireError;
+            return nil;
+        }
+
+        NSError *listError = nil;
+        NSArray<NSString *> *names = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:parent error:&listError];
+        if (!names) {
+            WQReleaseAccess(handle);
+            if (error) {
+                *error = listError ?: [NSError errorWithDomain:WQErrorDomain
+                                                          code:WQErrorScanFailed
+                                                      userInfo:@{NSLocalizedDescriptionKey: @"无法列出容器目录。"}];
+            }
+            return nil;
+        }
+
+        for (NSString *name in names) {
+            NSString *child = [parent stringByAppendingPathComponent:name];
+            NSString *identifier = WQContainerIdentifierForPath(child);
+            if (identifier.length == 0) identifier = @"";
+            [result addObject:@{@"path": child, @"identifier": identifier}];
+        }
+        WQReleaseAccess(handle);
+        return result;
+    }
+
+    uint64_t baseline = WQBaselineInode();
+    if (baseline == 0) {
+        WQSetError(error, WQErrorScanFailed, @"无法创建 inode baseline 临时文件。");
+        return nil;
+    }
+
+    uint64_t maxInode = baseline + 1024;
+    NSArray<NSString *> *paths = WQPathLeak(parent, maxInode);
+    if (!paths) {
+        WQSetError(error, WQErrorScanFailed, @"pathleak 无法读取目标父目录的文件系统信息。");
+        return nil;
+    }
+
+    for (NSString *child in paths) {
+        int64_t handle = WQAcquireAccess(child, NULL);
+        if (handle < 0) continue;
+        NSString *identifier = WQContainerIdentifierForPath(child);
+        if (identifier.length == 0) identifier = @"";
+        [result addObject:@{@"path": child, @"identifier": identifier}];
+        WQReleaseAccess(handle);
+    }
+    return result;
+}

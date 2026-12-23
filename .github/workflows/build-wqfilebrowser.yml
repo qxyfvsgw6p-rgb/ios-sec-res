@@ -1,0 +1,65 @@
+name: build-wqfilebrowser
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'filebrowser/**'
+      - '.github/workflows/build-wqfilebrowser.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    # GitHub's arm64 macOS runners (macos-latest/macos-15) were heavily
+    # capacity-constrained in late 2026. Intel macOS runners cross-compile an
+    # arm64 iOS app just fine and start reliably.
+    runs-on: macos-15-intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          sw_vers
+
+      - name: Build and ad-hoc sign IPA
+        run: |
+          set -euo pipefail
+          APP=WQFileBrowser
+          SRC=filebrowser/Source
+          rm -rf build
+          mkdir -p "build/Payload/$APP.app"
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isysroot "$SDK" \
+            -fobjc-arc -O2 -Wall -Wextra -I"$SRC" \
+            -framework UIKit -framework Foundation -framework CoreFoundation \
+            "$SRC"/*.m -o "build/Payload/$APP.app/$APP"
+          cp filebrowser/Info.plist "build/Payload/$APP.app/Info.plist"
+          plutil -lint "build/Payload/$APP.app/Info.plist"
+          file "build/Payload/$APP.app/$APP"
+          otool -L "build/Payload/$APP.app/$APP" || true
+          xattr -cr "build/Payload/$APP.app" || true
+          codesign --force --sign - --timestamp=none \
+            --entitlements filebrowser/WQFileBrowser.entitlements \
+            "build/Payload/$APP.app"
+          echo '--- code signature ---'
+          codesign -dv --verbose=4 "build/Payload/$APP.app" 2>&1
+          echo '--- embedded entitlements ---'
+          codesign -d --entitlements :- "build/Payload/$APP.app" 2>&1
+          echo '--- bundle ---'
+          ls -l "build/Payload/$APP.app"
+          (cd build && zip -qry ../WQFileBrowser-adhoc.ipa Payload)
+          ls -l WQFileBrowser-adhoc.ipa
+          unzip -l WQFileBrowser-adhoc.ipa
+
+      - name: Upload ad-hoc IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: WQFileBrowser-adhoc-ipa
+          path: WQFileBrowser-adhoc.ipa
+          if-no-files-found: error

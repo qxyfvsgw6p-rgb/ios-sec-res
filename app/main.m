@@ -149,7 +149,7 @@ static void runTests(void) {
         if (pCreate) {
             NSDictionary *empty = @{};
             void *ref = NULL;
-            int32_t ret = pCreate(NULL, (void *)empty, &ref);
+            int32_t ret = pCreate(NULL, (__bridge void *)empty, &ref);
             appendLine(@"framework Create(empty) ret=%#x ref=%p", ret, ref);
             if (ret == 0 && ref) {
                 if (pGetSO) {
