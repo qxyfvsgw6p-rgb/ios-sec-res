@@ -26,6 +26,6 @@ jobs:
         run: |
           git config user.name "avdgen"
           git config user.email "avdgen@users.noreply.github.com"
-          git add docs/avd/streams.js
-          git commit -m "avdgen: update HEVC/VP9 test streams" || true
+          git add docs/avd/streams.js docs/avd/videos.js docs/avd/mp4 2>/dev/null || git add docs/avd
+          git commit -m "avdgen: update streams + MP4 videos" || true
           git push
