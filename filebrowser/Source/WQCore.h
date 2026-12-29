@@ -38,8 +38,38 @@ uint64_t WQBaselineInode(void);
 /// permission for `parent`, only a file system id.
 NSArray<NSString *> * _Nullable WQPathLeak(NSString *parent, uint64_t maxInode);
 
-/// Reads com.apple.containermanager.identifier for a container directory.
+/// Reads the container's identifier from its xattrs (identifier/identity) or
+/// the container-manager path map. Returns nil when none is available.
 NSString * _Nullable WQContainerIdentifierForPath(NSString *path);
+
+/// Canonical lexical form used for container path comparisons: standardized,
+/// /var -> /private/var, no trailing slash. Does not resolve symlinks.
+NSString *WQCanonicalPath(NSString *path);
+
+/// YES when path is inside this app's own data container or its own App Group
+/// container (already covered by the app's own sandbox; no extension needed).
+BOOL WQPathIsInOwnSandbox(NSString *path);
+
+/// Resolves any path inside a container to the container root that must hold
+/// the sandbox extension. Sets *outNeedsExtension to NO for the app's own
+/// sandbox/App Group. Returns NO and sets error for paths outside known
+/// container roots.
+BOOL WQResolveContainerRoot(NSString *path,
+                            NSString * _Nullable * _Nullable outRoot,
+                            BOOL * _Nullable outNeedsExtension,
+                            NSError * _Nullable * _Nullable error);
+
+/// Paths of all containers the container manager reports under one parent.
+/// This supplements pathleak (fast, but may only return the caller's own
+/// containers on some releases) and is also used for identifier lookup.
+NSArray<NSString *> *WQMCMPathsUnderParent(NSString *parent);
+
+/// Picks the identifier from the iOS 27.2+ identity xattr text, if present.
+NSString * _Nullable WQIdentityIdentifierFromAttribute(NSData *value);
+
+/// container manager path -> identifier map, built by iterating container
+/// classes 0..14. Cached for the process lifetime.
+NSDictionary<NSString *, NSString *> *WQMCMPathIdentifierMap(void);
 
 /// Scans a container parent directory. If directlyListable is YES, an extension
 /// for the parent is acquired and the directory is listed. Otherwise pathleak

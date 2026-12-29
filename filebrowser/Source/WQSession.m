@@ -24,6 +24,37 @@
     return self;
 }
 
++ (instancetype)sessionForRootPath:(NSString *)rootPath
+                       displayName:(NSString *)displayName
+                             error:(NSError * _Nullable * _Nullable)error {
+    if (rootPath.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:WQErrorDomain
+                                         code:WQErrorTargetMissing
+                                     userInfo:@{NSLocalizedDescriptionKey: @"容器根路径为空。"}];
+        }
+        return nil;
+    }
+
+    if (WQPathIsInOwnSandbox(rootPath)) {
+        return [[self alloc] initWithRootPath:rootPath
+                                  displayName:displayName
+                                       handle:-1
+                               ownsExtension:NO];
+    }
+
+    NSError *acquireError = nil;
+    int64_t handle = WQAcquireAccess(rootPath, &acquireError);
+    if (handle < 0) {
+        if (error) *error = acquireError;
+        return nil;
+    }
+    return [[self alloc] initWithRootPath:rootPath
+                              displayName:displayName
+                                   handle:handle
+                           ownsExtension:YES];
+}
+
 - (void)invalidate {
     if (self.ownsExtension && self.handle >= 0) {
         WQReleaseAccess(self.handle);

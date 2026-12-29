@@ -2,6 +2,8 @@
 
 一个把 **worse_query 沙盒逃逸** 封装成可用文件浏览器的 iPadOS 研究 App，支持浏览其它 App / App Group / 系统 daemon 的容器，以及**新建、编辑、复制/粘贴、重命名、删除、导出、分享**这些基本操作。
 
+> 版本 1.2 新增：递归文件索引与全局搜索、容器关键词/名称索引、逐目录搜索、修复 Library/Documents 等目录漏显，以及通过 USB 从 PC 访问/操作文件的调试接口。
+
 > **仅用于你拥有且已授权的设备上的安全研究。** 这个 App 会读写其它 App 与部分系统 daemon 的数据容器；错误修改可能导致 App 或系统异常。请先保留设备备份。
 
 ## 它是什么
@@ -33,9 +35,23 @@
 - **System Group 容器**：`/private/var/containers/Shared/SystemGroup`（pathleak + 逐容器 extension）。
 - **内部 daemon 容器**：`/private/var/mobile/Containers/Data/InternalDaemon`。
 - **PlugInKit 容器**：`/private/var/mobile/Containers/Data/PluginKitPlugin`。
-- **打开路径…**：手动输入已知目录，例如一个特定 App 数据容器的完整路径。
+- **打开路径…**：手动输入已知目录或文件路径，例如一个特定 App 数据容器的完整路径或其 `Library`/`Documents` 子路径。
+- **搜索 / 索引**：进入后默认显示所有可达文件/目录的递归索引，可切换到“容器”范围；支持按文件名、完整路径、容器名称、bundle/group ID 及中文关键词过滤。查找结果可直接进入文件详情或所在文件夹。
+- **PC 调试接口**：通过 USB 端口转发，用 PC 命令行访问、搜索、读取、写入、复制、移动和删除所有可达文件。详见 [PC_DEBUG.md](PC_DEBUG.md)。
 
-容器列表会尝试通过 `com.apple.containermanager.identifier` xattr 显示 bundle/group identifier，并通过 LaunchServices 映射成 App 名称；失败时退化为 UUID / identifier。
+### 搜索与名称索引
+
+- 每个文件浏览器页面都有“搜索当前文件夹”搜索框（按名称/路径过滤）。
+- 容器列表和“搜索 / 索引”的“容器”范围支持按 App 名称、bundle ID、group ID、中文别名和关键词搜索。
+- 名称解析顺序：用户别名 → LaunchServices（若可用）→ 内置 Apple/常见 App 名称表 → `group.`/`systemgroup.` 前缀剥离后再查 → identifier；仍然未知时才回退到 UUID。
+- 容器 identifier 优先从 iOS 27.2+ 的 `com.apple.containermanager.identity` xattr 解析，其次旧 `identifier` xattr，再次 container manager 的 path→identifier 枚举表；不再只依赖在 27.2 上不可读的旧属性。
+- 用户别名保存在 `Documents/container-aliases.json`，可通过 PC API `/api/aliases` 批量上传。内置关键词表覆盖常见 Apple App、系统 daemon、System Group（如 MobileGestalt Cache、Configuration Profiles/Supervision）以及常见第三方 App（含中文名）。
+
+### 文件枚举
+
+- 目录枚举改用 `opendir`/`readdir`，不再因为某一条目的 `lstat` 失败而整条丢弃；元数据读不到时仍列出该条目并标记“元数据不可读”，必要时用 `stat` 或尝试 `opendir` 判断它是否为目录。
+- App 数据容器、System Group、daemon/PlugInKit 容器的发现同时使用 pathleak 和 container manager 的枚举结果，互为补充；容器内 `Library`、`Documents`、`tmp`、`SystemData`、隐藏文件等均递归枚举。
+- 全局搜索的“文件”范围包含所有可达目录与文件（含 `Library`、`Documents`）；会显示总数，并在索引建立过程中提示进度。该索引只读，不修改文件。
 
 ### 文件操作
 

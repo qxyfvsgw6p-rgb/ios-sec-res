@@ -5,13 +5,15 @@
 #import "WQSession.h"
 #import "WQUtils.h"
 
-@interface FileBrowserViewController ()
+@interface FileBrowserViewController () <UISearchResultsUpdating>
 @property (nonatomic, strong) WQSession *session;
 @property (nonatomic, copy) NSString *currentPath;
 @property (nonatomic, copy, nullable) NSArray<NSDictionary<NSString *, id> *> *entries;
+@property (nonatomic, copy, nullable) NSArray<NSDictionary<NSString *, id> *> *filteredEntries;
 @property (nonatomic, strong, nullable) NSError *loadError;
 @property (nonatomic, assign) BOOL loading;
 @property (nonatomic, assign) BOOL needsReload;
+@property (nonatomic, strong) UISearchController *searchController;
 @end
 
 @implementation FileBrowserViewController
@@ -32,9 +34,55 @@
     self.tableView.cellLayoutMarginsFollowReadableWidth = YES;
     self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
     self.tableView.allowsMultipleSelection = NO;
+
+    self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+    self.searchController.searchResultsUpdater = self;
+    self.searchController.obscuresBackgroundDuringPresentation = NO;
+    self.searchController.searchBar.placeholder = @"搜索当前文件夹";
+    self.searchController.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.navigationItem.searchController = self.searchController;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.definesPresentationContext = YES;
+
     [self updateTitle];
     [self updateMenu];
     [self reload];
+}
+
+- (NSArray<NSDictionary<NSString *, id> *> *)visibleEntries {
+    NSString *query = self.searchController.searchBar.text ?: @"";
+    if (query.length == 0) return self.entries ?: @[];
+    if (self.filteredEntries) return self.filteredEntries;
+    return self.entries ?: @[];
+}
+
+- (void)applySearchFilter {
+    NSString *query = self.searchController.searchBar.text ?: @"";
+    if (query.length == 0) {
+        self.filteredEntries = nil;
+        return;
+    }
+    NSCharacterSet *separators = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    NSArray<NSString *> *tokens = [query componentsSeparatedByCharactersInSet:separators];
+    NSMutableArray<NSDictionary<NSString *, id> *> *matches = [NSMutableArray array];
+    for (NSDictionary<NSString *, id> *entry in self.entries ?: @[]) {
+        NSString *text = [@[entry[@"name"] ?: @"", entry[@"path"] ?: @""] componentsJoinedByString:@"\n"];
+        BOOL matched = YES;
+        for (NSString *token in tokens) {
+            if (token.length == 0) continue;
+            if ([text rangeOfString:token options:NSCaseInsensitiveSearch].location == NSNotFound) {
+                matched = NO;
+                break;
+            }
+        }
+        if (matched) [matches addObject:entry];
+    }
+    self.filteredEntries = matches;
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    [self applySearchFilter];
+    [self.tableView reloadData];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -77,6 +125,7 @@
                 strongSelf.entries = items;
                 strongSelf.loadError = error;
                 strongSelf.loading = NO;
+                [strongSelf applySearchFilter];
                 [strongSelf.tableView reloadData];
                 if (strongSelf.needsReload) {
                     strongSelf.needsReload = NO;
@@ -111,13 +160,21 @@
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (self.loading || self.loadError || self.entries.count == 0) return 1;
-    return (NSInteger)self.entries.count;
+    if (self.loading || self.loadError) return 1;
+    NSArray *visible = [self visibleEntries];
+    if (visible.count == 0) return 1;
+    return (NSInteger)visible.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (self.loading) return self.currentPath;
     if (self.loadError) return self.currentPath;
+    NSString *query = self.searchController.searchBar.text ?: @"";
+    NSArray *visible = [self visibleEntries];
+    if (query.length > 0) {
+        return [NSString stringWithFormat:@"%@\n匹配 %lu / 共 %lu 项", self.currentPath,
+                (unsigned long)visible.count, (unsigned long)(self.entries.count)];
+    }
     return [NSString stringWithFormat:@"%@\n长按项目可复制、导出、重命名或删除；点 ＋ 可新建、粘贴或刷新。", self.currentPath];
 }
 
@@ -125,8 +182,16 @@
     if (self.loading) {
         return [self messageCellWithText:@"正在读取文件夹…" showSpinner:YES];
     }
-    if (self.loadError || self.entries.count == 0) {
-        NSString *text = self.loadError ? self.loadError.localizedDescription : @"空文件夹";
+    NSArray<NSDictionary<NSString *, id> *> *visible = [self visibleEntries];
+    if (self.loadError || visible.count == 0) {
+        NSString *text = nil;
+        if (self.loadError) {
+            text = self.loadError.localizedDescription;
+        } else if ((self.searchController.searchBar.text ?: @"").length > 0) {
+            text = @"没有匹配的项目";
+        } else {
+            text = @"空文件夹";
+        }
         return [self messageCellWithText:text showSpinner:NO];
     }
 
@@ -136,11 +201,12 @@
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:identifier];
     }
 
-    NSDictionary<NSString *, id> *entry = self.entries[(NSUInteger)indexPath.row];
+    NSDictionary<NSString *, id> *entry = visible[(NSUInteger)indexPath.row];
     NSString *name = entry[@"name"];
     NSString *path = entry[@"path"];
     BOOL isDir = [entry[@"isDirectory"] boolValue];
     BOOL isLink = [entry[@"isSymlink"] boolValue];
+    BOOL isUnknown = [entry[@"isUnknown"] boolValue];
     unsigned long long size = [entry[@"size"] unsignedLongLongValue];
     NSDate *date = entry[@"modificationDate"];
 
@@ -148,7 +214,9 @@
     cell.textLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightMedium];
     cell.textLabel.textColor = [UIColor labelColor];
 
-    if (isLink) {
+    if (isUnknown) {
+        cell.detailTextLabel.text = isDir ? @"文件夹（元数据不可读）" : @"元数据不可读";
+    } else if (isLink) {
         cell.detailTextLabel.text = @"符号链接";
     } else if (isDir) {
         cell.detailTextLabel.text = @"文件夹";
@@ -158,7 +226,9 @@
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
 
     NSString *imageName = @"doc.text";
-    if (isLink) {
+    if (isUnknown) {
+        imageName = isDir ? @"folder" : @"doc.text";
+    } else if (isLink) {
         imageName = @"link";
     } else if (isDir) {
         imageName = @"folder.fill";
@@ -180,9 +250,11 @@
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if (self.loading || self.loadError || self.entries.count == 0) return;
+    if (self.loading || self.loadError) return;
+    NSArray<NSDictionary<NSString *, id> *> *visible = [self visibleEntries];
+    if (visible.count == 0) return;
 
-    NSDictionary<NSString *, id> *entry = self.entries[(NSUInteger)indexPath.row];
+    NSDictionary<NSString *, id> *entry = visible[(NSUInteger)indexPath.row];
     NSString *path = entry[@"path"];
     BOOL isDir = [entry[@"isDirectory"] boolValue];
     BOOL isLink = [entry[@"isSymlink"] boolValue];
@@ -199,8 +271,10 @@
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
     contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
                                         point:(CGPoint)point {
-    if (self.loading || self.loadError || self.entries.count == 0) return nil;
-    NSDictionary<NSString *, id> *entry = self.entries[(NSUInteger)indexPath.row];
+    if (self.loading || self.loadError) return nil;
+    NSArray<NSDictionary<NSString *, id> *> *visible = [self visibleEntries];
+    if (visible.count == 0) return nil;
+    NSDictionary<NSString *, id> *entry = visible[(NSUInteger)indexPath.row];
     NSString *path = entry[@"path"];
     __weak typeof(self) weakSelf = self;
 

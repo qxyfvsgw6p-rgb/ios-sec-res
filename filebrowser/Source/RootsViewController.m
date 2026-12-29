@@ -1,6 +1,9 @@
 #import "RootsViewController.h"
 #import "ContainerListViewController.h"
 #import "FileBrowserViewController.h"
+#import "FileDetailViewController.h"
+#import "PCDebugViewController.h"
+#import "SearchIndexViewController.h"
 #import "WQCore.h"
 #import "WQSession.h"
 #import "WQUtils.h"
@@ -69,6 +72,13 @@
         }
     }
 
+    [files addObject:@{
+        @"title": @"搜索 / 索引",
+        @"subtitle": @"按关键词查找容器和所有可达文件（含 Library、Documents）",
+        @"kind": @"search",
+        @"image": @"magnifyingglass",
+    }];
+
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *containers = [NSMutableArray array];
     [containers addObject:@{
         @"title": @"App 数据容器",
@@ -128,9 +138,15 @@
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *tools = [NSMutableArray array];
     [tools addObject:@{
         @"title": @"打开路径…",
-        @"subtitle": @"手动输入可访问的目录路径",
+        @"subtitle": @"手动输入可访问的目录或文件路径",
         @"kind": @"openpath",
         @"image": @"magnifyingglass",
+    }];
+    [tools addObject:@{
+        @"title": @"PC 调试接口",
+        @"subtitle": @"通过 USB 从 PC 读取/写入/搜索文件（127.0.0.1:8787）",
+        @"kind": @"pcdebug",
+        @"image": @"desktopcomputer",
     }];
 
     self.sections = @[files, containers, tools];
@@ -184,7 +200,10 @@
     cell.imageView.image = imageName.length > 0 ? [UIImage systemImageNamed:imageName] : nil;
     cell.imageView.tintColor = [UIColor systemBlueColor];
 
-    if ([item[@"kind"] isEqualToString:@"category"] || [item[@"kind"] isEqualToString:@"openpath"] || [item[@"kind"] isEqualToString:@"mygroup"]) {
+    NSString *kind = item[@"kind"];
+    if ([kind isEqualToString:@"category"] || [kind isEqualToString:@"openpath"] ||
+        [kind isEqualToString:@"mygroup"] || [kind isEqualToString:@"search"] ||
+        [kind isEqualToString:@"pcdebug"]) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -236,12 +255,25 @@
 
     if ([kind isEqualToString:@"openpath"]) {
         [self promptForPath];
+        return;
+    }
+
+    if ([kind isEqualToString:@"search"]) {
+        SearchIndexViewController *vc = [[SearchIndexViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
+    }
+
+    if ([kind isEqualToString:@"pcdebug"]) {
+        PCDebugViewController *vc = [[PCDebugViewController alloc] init];
+        [self.navigationController pushViewController:vc animated:YES];
+        return;
     }
 }
 
 - (void)promptForPath {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"打开路径"
-                                                                   message:@"输入目录路径。容器路径必须是完整路径，例如 /private/var/mobile/Containers/Shared/AppGroup。"
+                                                                   message:@"输入目录或文件路径。可以输入容器内任意子路径，例如 /private/var/mobile/Containers/Data/Application/<UUID>/Library。"
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
         textField.placeholder = @"/private/var/mobile/Containers/Shared/AppGroup";
@@ -263,49 +295,54 @@
 }
 
 - (void)openArbitraryPath:(NSString *)rawPath {
-    NSString *path = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    while (path.length > 1 && [path hasSuffix:@"/"]) {
-        path = [path substringToIndex:path.length - 1];
-    }
-    if (path.length == 0 || ![path hasPrefix:@"/"]) {
-        WQShowAlert(self, @"路径无效", @"请输入以 / 开头的绝对目录路径。");
+    NSString *input = [rawPath stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (input.length == 0 || ![input hasPrefix:@"/"]) {
+        WQShowAlert(self, @"路径无效", @"请输入以 / 开头的绝对路径。");
         return;
     }
+    NSString *path = WQCanonicalPath(input);
 
-    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
-    NSString *documents = dirs.firstObject ?: @"";
-    NSString *groupPath = nil;
-    if (self.appGroup.length > 0) {
-        groupPath = [[NSFileManager defaultManager] containerURLForSecurityApplicationGroupIdentifier:self.appGroup].path;
+    NSError *resolveError = nil;
+    NSString *root = nil;
+    BOOL needsExtension = NO;
+    if (!WQResolveContainerRoot(path, &root, &needsExtension, &resolveError)) {
+        WQShowError(self, @"无法打开路径", resolveError);
+        return;
+    }
+    root = root ?: path;
+
+    NSString *displayName = nil;
+    if (needsExtension) {
+        NSString *identifier = WQContainerIdentifierForPath(root) ?: @"";
+        displayName = WQDisplayNameForPath(root, identifier);
+        if (displayName.length == 0) {
+            displayName = identifier.length > 0 ? identifier : root.lastPathComponent;
+        }
+    } else {
+        displayName = path.lastPathComponent.length > 0 ? path.lastPathComponent : path;
     }
 
-    BOOL alreadyAccessible = WQIsPathInside(path, documents) ||
-        (groupPath.length > 0 && WQIsPathInside(path, groupPath));
-
-    int64_t handle = -1;
-    BOOL ownsHandle = NO;
-    if (!alreadyAccessible) {
-        NSError *error = nil;
-        handle = WQAcquireAccess(path, &error);
-        if (handle < 0) {
-            WQShowError(self, @"无法打开路径", error);
-            return;
-        }
-        ownsHandle = YES;
+    NSError *sessionError = nil;
+    WQSession *session = [WQSession sessionForRootPath:root displayName:displayName error:&sessionError];
+    if (!session) {
+        WQShowError(self, @"无法打开路径", sessionError);
+        return;
     }
 
     BOOL isDir = NO;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir] || !isDir) {
-        if (ownsHandle) WQReleaseAccess(handle);
-        WQShowAlert(self, @"无法打开路径", @"目标不存在或不是目录。");
+    BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:path isDirectory:&isDir];
+    if (!exists) {
+        [session invalidate];
+        WQShowAlert(self, @"无法打开路径", @"目标不存在。");
         return;
     }
 
-    WQSession *session = [[WQSession alloc] initWithRootPath:path
-                                                 displayName:path.lastPathComponent.length > 0 ? path.lastPathComponent : path
-                                                      handle:handle
-                                              ownsExtension:ownsHandle];
-    FileBrowserViewController *vc = [[FileBrowserViewController alloc] initWithSession:session path:path];
+    UIViewController *vc = nil;
+    if (isDir) {
+        vc = [[FileBrowserViewController alloc] initWithSession:session path:path];
+    } else {
+        vc = [[FileDetailViewController alloc] initWithSession:session path:path];
+    }
     [self.navigationController pushViewController:vc animated:YES];
 }
 

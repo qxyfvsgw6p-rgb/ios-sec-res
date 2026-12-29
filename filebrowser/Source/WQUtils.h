@@ -7,9 +7,15 @@ void WQAfterDelay(NSTimeInterval delay, dispatch_block_t block);
 
 /// Directory listing. Each dictionary has:
 ///   name (NSString), path (NSString), isDirectory (NSNumber BOOL),
-///   isSymlink (NSNumber BOOL), size (NSNumber uint64), modificationDate (NSDate).
+///   isSymlink (NSNumber BOOL), size (NSNumber uint64), modificationDate (NSDate),
+///   isUnknown (NSNumber BOOL: metadata could not be read; entry is still listed).
+/// Uses opendir/readdir and never drops an entry solely because lstat fails.
 NSArray<NSDictionary<NSString *, id> *> * _Nullable WQListDirectory(
     NSString *path, NSError * _Nullable * _Nullable error);
+
+/// Append a timestamped diagnostic line to Documents/wqfs-debug.log.
+void WQDebugLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+NSString *WQDebugLogPath(void);
 
 NSString *WQFormatSize(unsigned long long size);
 NSString *WQFormatDate(NSDate * _Nullable date);

@@ -18,6 +18,12 @@ NS_ASSUME_NONNULL_BEGIN
                           handle:(int64_t)handle
                   ownsExtension:(BOOL)ownsExtension;
 
+/// Creates a session for a resolved container root. Own-sandbox/App Group paths
+/// need no extension; other roots acquire one with WQAcquireAccess().
++ (instancetype)sessionForRootPath:(NSString *)rootPath
+                       displayName:(NSString *)displayName
+                             error:(NSError * _Nullable * _Nullable)error;
+
 - (void)invalidate;
 
 @end

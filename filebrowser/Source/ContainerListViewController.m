@@ -5,26 +5,47 @@
 #import "WQSession.h"
 #import "WQUtils.h"
 
-@interface ContainerListViewController ()
+@interface ContainerListViewController () <UISearchResultsUpdating>
 @property (nonatomic, copy) NSString *listTitle;
 @property (nonatomic, copy) NSString *parentPath;
 @property (nonatomic, assign) BOOL directlyListable;
 @property (nonatomic, copy, nullable) NSArray<NSDictionary<NSString *, NSString *> *> *containers;
+@property (nonatomic, copy, nullable) NSArray<NSDictionary<NSString *, NSString *> *> *filteredContainers;
 @property (nonatomic, strong, nullable) NSError *scanError;
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, assign) BOOL scanned;
 @property (nonatomic, strong) UIBarButtonItem *refreshItem;
+@property (nonatomic, strong) UISearchController *searchController;
 @end
 
 static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
-    NSString *identifier = item[@"identifier"] ?: @"";
     NSString *path = item[@"path"] ?: @"";
-    if (identifier.length > 0) {
-        NSString *name = WQDisplayNameForIdentifier(identifier);
-        if (name.length > 0) return name;
-        return identifier;
+    NSString *identifier = item[@"identifier"] ?: @"";
+    if (identifier.length == 0 && path.length > 0) {
+        identifier = WQContainerIdentifierForPath(path) ?: @"";
     }
+    NSString *name = WQDisplayNameForPath(path, identifier);
+    if (name.length > 0) return name;
+    if (identifier.length > 0) return identifier;
     return path.lastPathComponent.length > 0 ? path.lastPathComponent : @"未识别容器";
+}
+
+static BOOL WQContainerMatchesQuery(NSDictionary<NSString *, NSString *> *item, NSString *query) {
+    if (query.length == 0) return YES;
+    NSString *path = item[@"path"] ?: @"";
+    NSString *identifier = item[@"identifier"] ?: @"";
+    NSArray<NSString *> *keywords = WQSearchKeywordsForContainer(path, identifier);
+    NSMutableArray<NSString *> *parts = [keywords mutableCopy] ?: [NSMutableArray array];
+    [parts addObjectsFromArray:@[WQContainerTitle(item), identifier, path]];
+    NSString *text = [parts componentsJoinedByString:@"\n"];
+    NSCharacterSet *separators = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+    for (NSString *token in [query componentsSeparatedByCharactersInSet:separators]) {
+        if (token.length == 0) continue;
+        if ([text rangeOfString:token options:NSCaseInsensitiveSearch].location == NSNotFound) {
+            return NO;
+        }
+    }
+    return YES;
 }
 
 @implementation ContainerListViewController
@@ -55,11 +76,50 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
     self.refreshItem.accessibilityLabel = @"重新扫描";
     self.navigationItem.rightBarButtonItem = self.refreshItem;
 
+    self.searchController = [[UISearchController alloc] initWithSearchResultsController:nil];
+    self.searchController.searchResultsUpdater = self;
+    self.searchController.obscuresBackgroundDuringPresentation = NO;
+    self.searchController.searchBar.placeholder = @"搜索名称、bundle ID 或关键词";
+    self.searchController.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.navigationItem.searchController = self.searchController;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.definesPresentationContext = YES;
+
     [self startScan];
 }
 
 - (void)refreshTapped {
     [self startScan];
+}
+
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)visibleContainers {
+    NSString *query = self.searchController.searchBar.text ?: @"";
+    if (query.length == 0) return self.containers ?: @[];
+    if (self.filteredContainers) return self.filteredContainers;
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *matches = [NSMutableArray array];
+    for (NSDictionary<NSString *, NSString *> *item in self.containers ?: @[]) {
+        if (WQContainerMatchesQuery(item, query)) [matches addObject:item];
+    }
+    self.filteredContainers = matches;
+    return matches;
+}
+
+- (void)applySearchFilter {
+    NSString *query = self.searchController.searchBar.text ?: @"";
+    if (query.length == 0) {
+        self.filteredContainers = nil;
+        return;
+    }
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *matches = [NSMutableArray array];
+    for (NSDictionary<NSString *, NSString *> *item in self.containers ?: @[]) {
+        if (WQContainerMatchesQuery(item, query)) [matches addObject:item];
+    }
+    self.filteredContainers = matches;
+}
+
+- (void)updateSearchResultsForSearchController:(UISearchController *)searchController {
+    [self applySearchFilter];
+    [self.tableView reloadData];
 }
 
 - (void)startScan {
@@ -68,6 +128,7 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
     self.scanned = NO;
     self.scanError = nil;
     self.containers = nil;
+    self.filteredContainers = nil;
     self.refreshItem.enabled = NO;
     [self.tableView reloadData];
 
@@ -100,6 +161,7 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
                 strongSelf.scanning = NO;
                 strongSelf.scanned = YES;
                 strongSelf.refreshItem.enabled = YES;
+                [strongSelf applySearchFilter];
                 [strongSelf.tableView reloadData];
             });
         }
@@ -115,7 +177,9 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (self.scanning || !self.scanned) return 1;
     if (self.containers.count == 0) return 1;
-    return (NSInteger)self.containers.count;
+    NSArray *visible = [self visibleContainers];
+    if (visible.count == 0) return 1;
+    return (NSInteger)visible.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
@@ -127,6 +191,12 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
     }
     if (self.containers.count == 0) {
         return self.parentPath;
+    }
+    NSArray *visible = [self visibleContainers];
+    NSString *query = self.searchController.searchBar.text ?: @"";
+    if (query.length > 0) {
+        return [NSString stringWithFormat:@"%@\n匹配 %lu / 共 %lu 个容器",
+                self.parentPath, (unsigned long)visible.count, (unsigned long)self.containers.count];
     }
     return [NSString stringWithFormat:@"%@\n发现 %lu 个可访问容器", self.parentPath, (unsigned long)self.containers.count];
 }
@@ -155,9 +225,13 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
         return [self messageCellWithText:@"正在扫描容器…" showSpinner:YES];
     }
 
+    NSArray<NSDictionary<NSString *, NSString *> *> *visible = [self visibleContainers];
     if (self.containers.count == 0) {
         NSString *text = self.scanError ? self.scanError.localizedDescription : @"未发现可访问容器";
         return [self messageCellWithText:text showSpinner:NO];
+    }
+    if (visible.count == 0) {
+        return [self messageCellWithText:@"没有匹配的容器" showSpinner:NO];
     }
 
     static NSString *identifier = @"ContainerCell";
@@ -166,7 +240,7 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
         cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:identifier];
     }
 
-    NSDictionary<NSString *, NSString *> *item = self.containers[(NSUInteger)indexPath.row];
+    NSDictionary<NSString *, NSString *> *item = visible[(NSUInteger)indexPath.row];
     NSString *identifierValue = item[@"identifier"] ?: @"";
     NSString *folder = (item[@"path"] ?: @"").lastPathComponent;
     NSString *title = WQContainerTitle(item);
@@ -193,22 +267,22 @@ static NSString *WQContainerTitle(NSDictionary<NSString *, NSString *> *item) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (self.scanning || !self.scanned || self.containers.count == 0) return;
+    NSArray<NSDictionary<NSString *, NSString *> *> *visible = [self visibleContainers];
+    if (visible.count == 0) return;
 
-    NSDictionary<NSString *, NSString *> *item = self.containers[(NSUInteger)indexPath.row];
+    NSDictionary<NSString *, NSString *> *item = visible[(NSUInteger)indexPath.row];
     NSString *path = item[@"path"];
     if (path.length == 0) return;
 
     NSError *error = nil;
-    int64_t handle = WQAcquireAccess(path, &error);
-    if (handle < 0) {
+    WQSession *session = [WQSession sessionForRootPath:path
+                                           displayName:WQContainerTitle(item)
+                                                 error:&error];
+    if (!session) {
         WQShowError(self, @"无法打开容器", error);
         return;
     }
 
-    WQSession *session = [[WQSession alloc] initWithRootPath:path
-                                                 displayName:WQContainerTitle(item)
-                                                      handle:handle
-                                              ownsExtension:YES];
     FileBrowserViewController *vc = [[FileBrowserViewController alloc] initWithSession:session path:path];
     [self.navigationController pushViewController:vc animated:YES];
 }

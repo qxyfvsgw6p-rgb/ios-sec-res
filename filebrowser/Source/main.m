@@ -1,5 +1,6 @@
 #import <UIKit/UIKit.h>
 #import "RootsViewController.h"
+#import "WQDebugServer.h"
 
 @interface AppDelegate : UIResponder <UIApplicationDelegate>
 @property (strong, nonatomic) UIWindow *window;
@@ -15,6 +16,10 @@
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:root];
     self.window.rootViewController = nav;
     [self.window makeKeyAndVisible];
+
+    // Loopback-only PC debug API (127.0.0.1:8787). PC reaches it through
+    // `pymobiledevice3 usbmux forward`; every route requires the random token.
+    [[WQDebugServer shared] startIfNeeded];
 
     NSLog(@"[WQFileBrowser] launched on %@ %@", [[UIDevice currentDevice] systemName], [[UIDevice currentDevice] systemVersion]);
     return YES;

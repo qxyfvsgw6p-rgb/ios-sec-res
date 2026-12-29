@@ -21,6 +21,7 @@
 #import <sys/mount.h>
 #import <sys/stat.h>
 #import <sys/xattr.h>
+#import <dirent.h>
 
 NSString * const WQErrorDomain = @"WQFileBrowserError";
 NSString * const WQDefaultAppGroup = @"group.com.iosaresearch.wqfilebrowser";
@@ -36,19 +37,37 @@ typedef char *(*container_copy_sandbox_token_fn)(void *);
 typedef int64_t (*sandbox_extension_consume_fn)(const char *);
 typedef int (*sandbox_extension_release_fn)(int64_t);
 typedef void *(*xpc_string_create_fn)(const char *);
+typedef void (*container_query_iterate_results_sync_fn)(void *, bool (^)(void *));
+typedef const char *(*container_object_get_path_fn)(void *);
+typedef const char *(*container_object_get_identifier_fn)(void *);
 
 typedef void *(*sec_task_create_from_self_fn)(CFAllocatorRef);
 typedef CFTypeRef (*sec_task_copy_value_for_entitlement_fn)(void *, CFStringRef, CFErrorRef *);
 
 static pthread_mutex_t gAccessMutex = PTHREAD_MUTEX_INITIALIZER;
 
-static NSString *WQNormalizePath(NSString *path) {
-    if (path.length <= 1) return path;
-    NSString *result = path;
+NSString *WQCanonicalPath(NSString *path) {
+    if (path.length == 0) return path;
+    NSString *result = [path stringByStandardizingPath];
+    // /var is a symlink to /private/var on iOS. Standardizing does not resolve
+    // symlinks, so normalize the prefix lexically for MCM/store comparisons.
+    if ([result hasPrefix:@"/var/"]) {
+        result = [@"/private" stringByAppendingString:result];
+    }
     while (result.length > 1 && [result hasSuffix:@"/"]) {
         result = [result substringToIndex:result.length - 1];
     }
     return result;
+}
+
+static NSString *WQNormalizePath(NSString *path) {
+    return WQCanonicalPath(path);
+}
+
+static BOOL WQPathHasPrefix(NSString *path, NSString *root) {
+    if (path.length == 0 || root.length == 0) return NO;
+    if ([path isEqualToString:root]) return YES;
+    return [path hasPrefix:[root stringByAppendingString:@"/"]];
 }
 
 static void WQSetError(NSError * _Nullable * _Nullable error, WQErrorCode code, NSString *message) {
@@ -159,6 +178,77 @@ NSString *WQAccessibleGroup(void) {
         group = WQFindAccessibleGroup();
     });
     return group;
+}
+
+BOOL WQPathIsInOwnSandbox(NSString *path) {
+    if (path.length == 0) return NO;
+    NSString *canonical = WQCanonicalPath(path);
+    NSString *home = WQCanonicalPath(NSHomeDirectory());
+    if (home.length > 0 && WQPathHasPrefix(canonical, home)) return YES;
+
+    NSString *group = WQAccessibleGroup();
+    if (group.length > 0) {
+        NSURL *groupURL = [[NSFileManager defaultManager]
+            containerURLForSecurityApplicationGroupIdentifier:group];
+        if (groupURL.path.length > 0) {
+            NSString *groupRoot = WQCanonicalPath(groupURL.path);
+            if (WQPathHasPrefix(canonical, groupRoot)) return YES;
+        }
+    }
+    return NO;
+}
+
+BOOL WQResolveContainerRoot(NSString *path,
+                            NSString * _Nullable * _Nullable outRoot,
+                            BOOL * _Nullable outNeedsExtension,
+                            NSError * _Nullable * _Nullable error) {
+    if (path.length == 0 || ![path hasPrefix:@"/"]) {
+        WQSetError(error, WQErrorTargetMissing, @"路径为空或不是绝对路径。");
+        return NO;
+    }
+
+    NSString *canonical = WQCanonicalPath(path);
+    if (WQPathIsInOwnSandbox(canonical)) {
+        if (outRoot) *outRoot = canonical;
+        if (outNeedsExtension) *outNeedsExtension = NO;
+        return YES;
+    }
+
+    // Container roots that require a sandbox extension. The parent itself may
+    // be directly listable; paths inside it resolve to the first child.
+    static NSArray<NSString *> *parents = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        parents = @[
+            @"/private/var/mobile/Containers/Data/Application",
+            @"/private/var/mobile/Containers/Shared/AppGroup",
+            @"/private/var/containers/Shared/SystemGroup",
+            @"/private/var/containers/Data/System",
+            @"/private/var/mobile/Containers/Data/InternalDaemon",
+            @"/private/var/mobile/Containers/Data/PluginKitPlugin",
+        ];
+    });
+
+    for (NSString *parent in parents) {
+        if ([canonical isEqualToString:parent]) {
+            if (outRoot) *outRoot = canonical;
+            if (outNeedsExtension) *outNeedsExtension = YES;
+            return YES;
+        }
+        if (![canonical hasPrefix:[parent stringByAppendingString:@"/"]]) continue;
+        NSString *remainder = [canonical substringFromIndex:parent.length + 1];
+        NSRange slash = [remainder rangeOfString:@"/"];
+        NSString *child = slash.location == NSNotFound ? remainder : [remainder substringToIndex:slash.location];
+        if (child.length == 0) break;
+        NSString *root = [parent stringByAppendingPathComponent:child];
+        if (outRoot) *outRoot = root;
+        if (outNeedsExtension) *outNeedsExtension = YES;
+        return YES;
+    }
+
+    WQSetError(error, WQErrorUnsupported,
+               [NSString stringWithFormat:@"路径不属于可识别的容器根：%@", canonical]);
+    return NO;
 }
 
 static NSString *WQAcquireErrorMessage(int64_t code, NSString *target) {
@@ -392,24 +482,172 @@ NSArray<NSString *> *WQPathLeak(NSString *parent, uint64_t maxInode) {
     return result;
 }
 
+NSString *WQIdentityIdentifierFromAttribute(NSData *value) {
+    if (value.length == 0 || value.length > 4096) return nil;
+    NSString *text = [[NSString alloc] initWithData:value encoding:NSUTF8StringEncoding];
+    if (!text) return nil;
+    NSString *found = nil;
+    for (NSString *raw in [text componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![line hasPrefix:@"identifier:"]) continue;
+        NSString *ident = [[line substringFromIndex:11]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (ident.length == 0 ||
+            [ident rangeOfCharacterFromSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]].location != NSNotFound) {
+            return nil;
+        }
+        if (found) return nil;
+        found = ident;
+    }
+    return found;
+}
+
+static pthread_mutex_t gMCMMutex = PTHREAD_MUTEX_INITIALIZER;
+static NSDictionary<NSString *, NSString *> *gMCMIdentifiers = nil;
+static NSArray<NSString *> *gMCMPaths = nil;
+
+static void WQBuildMCMMapLocked(void) {
+    if (gMCMPaths != nil) return;
+    NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *paths = [NSMutableSet set];
+
+    void *mgr = dlopen("/usr/lib/system/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!mgr) mgr = dlopen("/usr/lib/libsystem_containermanager.dylib", RTLD_NOW | RTLD_LOCAL);
+    if (!mgr) {
+        gMCMIdentifiers = @{};
+        gMCMPaths = @[];
+        return;
+    }
+
+    container_query_create_fn create = (container_query_create_fn)dlsym(mgr, "container_query_create");
+    container_query_set_class_fn setClass = (container_query_set_class_fn)dlsym(mgr, "container_query_set_class");
+    container_query_iterate_results_sync_fn iterate =
+        (container_query_iterate_results_sync_fn)dlsym(mgr, "container_query_iterate_results_sync");
+    container_query_free_fn freeQuery = (container_query_free_fn)dlsym(mgr, "container_query_free");
+    container_object_get_path_fn getPath =
+        (container_object_get_path_fn)dlsym(mgr, "container_object_get_path");
+    if (!getPath) getPath = (container_object_get_path_fn)dlsym(mgr, "container_result_get_path");
+    container_object_get_identifier_fn getIdentifier =
+        (container_object_get_identifier_fn)dlsym(mgr, "container_object_get_identifier");
+    if (!getIdentifier) getIdentifier = (container_object_get_identifier_fn)dlsym(mgr, "container_result_get_identifier");
+
+    if (create && setClass && iterate && freeQuery && getPath) {
+        for (uint64_t cls = 0; cls <= 14; cls++) {
+            void *query = create();
+            if (!query) continue;
+            setClass(query, cls);
+            @try {
+                iterate(query, ^bool(void *object) {
+                    const char *path = object ? getPath(object) : NULL;
+                    if (!path || !path[0]) return true;
+                    NSString *pathString = [NSString stringWithUTF8String:path];
+                    if (pathString.length == 0) return true;
+                    NSString *canonical = WQCanonicalPath(pathString);
+                    if (canonical.length == 0) return true;
+                    [paths addObject:canonical];
+                    if (getIdentifier) {
+                        const char *ident = getIdentifier(object);
+                        if (ident && ident[0]) {
+                            NSString *identifier = [NSString stringWithUTF8String:ident];
+                            if (identifier.length > 0) map[canonical] = identifier;
+                        }
+                    }
+                    return true;
+                });
+            } @catch (NSException *exception) {
+                NSLog(@"[WQFileBrowser] MCM class %llu enumeration failed: %@",
+                      (unsigned long long)cls, exception.reason);
+            }
+            freeQuery(query);
+        }
+    }
+    dlclose(mgr);
+
+    gMCMIdentifiers = [map copy];
+    gMCMPaths = [paths.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    NSLog(@"[WQFileBrowser] MCM map: %lu paths, %lu identifiers",
+          (unsigned long)gMCMPaths.count, (unsigned long)gMCMIdentifiers.count);
+}
+
+NSDictionary<NSString *, NSString *> *WQMCMPathIdentifierMap(void) {
+    pthread_mutex_lock(&gMCMMutex);
+    WQBuildMCMMapLocked();
+    NSDictionary<NSString *, NSString *> *map = gMCMIdentifiers;
+    pthread_mutex_unlock(&gMCMMutex);
+    return map ?: @{};
+}
+
+NSArray<NSString *> *WQMCMPathsUnderParent(NSString *parent) {
+    NSString *canonicalParent = WQCanonicalPath(parent);
+    if (canonicalParent.length == 0) return @[];
+    NSString *prefix = [canonicalParent stringByAppendingString:@"/"];
+    NSMutableArray<NSString *> *result = [NSMutableArray array];
+
+    pthread_mutex_lock(&gMCMMutex);
+    WQBuildMCMMapLocked();
+    for (NSString *path in gMCMPaths ?: @[]) {
+        if (![path hasPrefix:prefix]) continue;
+        NSString *remainder = [path substringFromIndex:prefix.length];
+        if (remainder.length == 0 || [remainder containsString:@"/"]) continue;
+        [result addObject:path];
+    }
+    pthread_mutex_unlock(&gMCMMutex);
+
+    [result sortUsingSelector:@selector(compare:)];
+    return result;
+}
+
 NSString *WQContainerIdentifierForPath(NSString *path) {
     if (path.length == 0) return nil;
-    char buffer[1024];
+    NSString *canonical = WQCanonicalPath(path);
+
+    char buffer[2048];
     memset(buffer, 0, sizeof(buffer));
-    ssize_t length = getxattr(path.fileSystemRepresentation,
+    ssize_t length = getxattr(canonical.fileSystemRepresentation,
                               "com.apple.containermanager.identifier",
                               buffer,
                               sizeof(buffer) - 1,
                               0,
                               0);
-    if (length <= 0) return nil;
-    buffer[length] = '\0';
+    if (length > 0) {
+        buffer[length] = '\0';
+        NSString *identifier = [NSString stringWithUTF8String:buffer];
+        identifier = [identifier stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (identifier.length > 0) return identifier;
+    }
 
-    NSString *identifier = [NSString stringWithUTF8String:buffer];
-    if (!identifier) return nil;
-    identifier = [identifier stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    return identifier.length > 0 ? identifier : nil;
+    // iOS 27.2+ replaced the identifier attribute with a text identity blob.
+    char identity[4096];
+    memset(identity, 0, sizeof(identity));
+    length = getxattr(canonical.fileSystemRepresentation,
+                      "com.apple.containermanager.identity",
+                      identity,
+                      sizeof(identity) - 1,
+                      0,
+                      0);
+    if (length > 0) {
+        NSData *data = [NSData dataWithBytes:identity length:(NSUInteger)length];
+        NSString *identifier = WQIdentityIdentifierFromAttribute(data);
+        if (identifier.length > 0) return identifier;
+    }
+
+    NSDictionary<NSString *, NSString *> *map = WQMCMPathIdentifierMap();
+    NSString *mapped = map[canonical];
+    if (mapped.length > 0) return mapped;
+
+    // Last resort: the container metadata plist, when readable.
+    NSString *metadataPath = [canonical stringByAppendingPathComponent:
+        @".com.apple.mobile_container_manager.metadata.plist"];
+    NSDictionary *metadata = [NSDictionary dictionaryWithContentsOfFile:metadataPath];
+    if ([metadata isKindOfClass:[NSDictionary class]]) {
+        id value = metadata[@"MCMMetadataIdentifier"];
+        if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
+            return (NSString *)value;
+        }
+    }
+    return nil;
 }
 
 NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
@@ -430,6 +668,7 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
     }
 
     NSMutableArray<NSDictionary<NSString *, NSString *> *> *result = [NSMutableArray array];
+    NSArray<NSString *> *mcmPaths = WQMCMPathsUnderParent(parent);
 
     if (directlyListable) {
         NSError *acquireError = nil;
@@ -442,7 +681,17 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
         NSError *listError = nil;
         NSArray<NSString *> *names = [[NSFileManager defaultManager]
             contentsOfDirectoryAtPath:parent error:&listError];
-        if (!names) {
+
+        NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
+        for (NSString *name in names ?: @[]) {
+            if (name.length == 0) continue;
+            [candidates addObject:[parent stringByAppendingPathComponent:name]];
+        }
+        for (NSString *path in mcmPaths) {
+            [candidates addObject:path];
+        }
+
+        if (candidates.count == 0 && !names) {
             WQReleaseAccess(handle);
             if (error) {
                 *error = listError ?: [NSError errorWithDomain:WQErrorDomain
@@ -452,8 +701,7 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
             return nil;
         }
 
-        for (NSString *name in names) {
-            NSString *child = [parent stringByAppendingPathComponent:name];
+        for (NSString *child in candidates) {
             NSString *identifier = WQContainerIdentifierForPath(child);
             if (identifier.length == 0) identifier = @"";
             [result addObject:@{@"path": child, @"identifier": identifier}];
@@ -462,20 +710,26 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
         return result;
     }
 
+    NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
     uint64_t baseline = WQBaselineInode();
-    if (baseline == 0) {
-        WQSetError(error, WQErrorScanFailed, @"无法创建 inode baseline 临时文件。");
+    if (baseline > 0) {
+        NSArray<NSString *> *paths = WQPathLeak(parent, baseline + 1024);
+        for (NSString *path in paths ?: @[]) {
+            [candidates addObject:path];
+        }
+    }
+    for (NSString *path in mcmPaths) {
+        [candidates addObject:path];
+    }
+
+    if (candidates.count == 0) {
+        WQSetError(error, WQErrorScanFailed,
+                   baseline == 0 ? @"无法创建 inode baseline 临时文件。"
+                                 : @"pathleak 与 container manager 都没有找到容器。");
         return nil;
     }
 
-    uint64_t maxInode = baseline + 1024;
-    NSArray<NSString *> *paths = WQPathLeak(parent, maxInode);
-    if (!paths) {
-        WQSetError(error, WQErrorScanFailed, @"pathleak 无法读取目标父目录的文件系统信息。");
-        return nil;
-    }
-
-    for (NSString *child in paths) {
+    for (NSString *child in candidates) {
         int64_t handle = WQAcquireAccess(child, NULL);
         if (handle < 0) continue;
         NSString *identifier = WQContainerIdentifierForPath(child);

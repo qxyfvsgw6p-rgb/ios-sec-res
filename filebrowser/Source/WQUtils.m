@@ -1,9 +1,70 @@
 #import "WQUtils.h"
+#import <dirent.h>
 #import <dispatch/dispatch.h>
 #import <errno.h>
 #import <limits.h>
+#import <stdarg.h>
+#import <stdio.h>
 #import <string.h>
 #import <sys/stat.h>
+
+static NSObject *WQLogLock(void) {
+    static NSObject *lock = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
+NSString *WQDebugLogPath(void) {
+    NSArray<NSString *> *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    NSString *documents = dirs.firstObject;
+    if (documents.length == 0) return @"";
+    return [documents stringByAppendingPathComponent:@"wqfs-debug.log"];
+}
+
+void WQDebugLog(NSString *format, ...) {
+    if (format.length == 0) return;
+    va_list args;
+    va_start(args, format);
+    NSString *message = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    if (message.length == 0) return;
+
+    NSString *logPath = WQDebugLogPath();
+    if (logPath.length == 0) return;
+    static NSDateFormatter *formatter = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.dateFormat = @"yyyy-MM-dd HH:mm:ss.SSS";
+        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    });
+
+    @synchronized (WQLogLock()) {
+        NSString *line = [NSString stringWithFormat:@"%@ %@\n", [formatter stringFromDate:[NSDate date]], message];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        // Keep the debug log small; rotate once it exceeds ~2 MiB.
+        NSDictionary *attributes = [fm attributesOfItemAtPath:logPath error:nil];
+        if ([attributes[NSFileSize] unsignedLongLongValue] > 2u * 1024u * 1024u) {
+            [fm removeItemAtPath:logPath error:nil];
+        }
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (![fm fileExistsAtPath:logPath]) {
+            [data writeToFile:logPath atomically:YES];
+            return;
+        }
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:logPath];
+        if (!handle) return;
+        @try {
+            [handle seekToEndOfFile];
+            [handle writeData:data];
+        } @catch (NSException *exception) {
+            // Logging must never break a file operation.
+        } @finally {
+            [handle closeFile];
+        }
+    }
+}
 
 static NSString *gCopiedPath = nil;
 
@@ -61,31 +122,92 @@ NSString *WQFormatDate(NSDate *date) {
 }
 
 NSArray<NSDictionary<NSString *, id> *> *WQListDirectory(NSString *path, NSError **error) {
-    NSFileManager *fm = [NSFileManager defaultManager];
-    NSError *listError = nil;
-    NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:path error:&listError];
-    if (!names) {
-        if (error) *error = listError;
+    if (path.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:NSPOSIXErrorDomain
+                                         code:ENOENT
+                                     userInfo:@{NSLocalizedDescriptionKey: @"目录路径为空。"}];
+        }
         return nil;
     }
 
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSMutableArray<NSDictionary<NSString *, id> *> *result = [NSMutableArray array];
+
+    // Use opendir/readdir instead of NSFileManager so entries are never hidden
+    // by Foundation's error handling. The old implementation dropped an entry
+    // whenever lstat() failed, which made some protected dirs (e.g. a foreign
+    // container's Library/Documents) disappear from the listing.
+    DIR *dir = opendir(path.fileSystemRepresentation);
+    if (dir) {
+        struct dirent *entry = NULL;
+        while ((entry = readdir(dir)) != NULL) {
+            if (entry->d_name[0] == '.' &&
+                (entry->d_name[1] == '\0' || (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
+                continue;
+            }
+            NSString *name = [NSString stringWithFileSystemRepresentation:entry->d_name
+                                                                    length:strlen(entry->d_name)];
+            if (name.length > 0) [names addObject:name];
+        }
+        closedir(dir);
+    } else {
+        int savedErrno = errno;
+        NSError *listError = nil;
+        NSArray<NSString *> *fallback = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:path error:&listError];
+        if (!fallback) {
+            if (error) {
+                *error = listError ?: [NSError errorWithDomain:NSPOSIXErrorDomain
+                                                           code:savedErrno
+                                                       userInfo:@{
+                    NSLocalizedDescriptionKey: [NSString stringWithFormat:@"无法打开目录：%s", strerror(savedErrno)]
+                }];
+            }
+            return nil;
+        }
+        [names addObjectsFromArray:fallback];
+    }
+
     for (NSString *name in names) {
         NSString *child = [path stringByAppendingPathComponent:name];
         struct stat st;
-        if (lstat(child.fileSystemRepresentation, &st) != 0) {
-            continue;
+        BOOL haveMetadata = NO;
+        BOOL isLink = NO;
+        BOOL isDir = NO;
+        BOOL isUnknown = NO;
+
+        if (lstat(child.fileSystemRepresentation, &st) == 0) {
+            haveMetadata = YES;
+            isLink = S_ISLNK(st.st_mode) ? YES : NO;
+            isDir = S_ISDIR(st.st_mode) ? YES : NO;
+        } else if (stat(child.fileSystemRepresentation, &st) == 0) {
+            // lstat failed (e.g. a metadata restriction) but the target is
+            // still identifiable. Keep the entry.
+            haveMetadata = YES;
+            isDir = S_ISDIR(st.st_mode) ? YES : NO;
+        } else {
+            // Metadata is unavailable. Probe whether it can be opened as a
+            // directory; either way, list the entry instead of hiding it.
+            DIR *probe = opendir(child.fileSystemRepresentation);
+            if (probe) {
+                closedir(probe);
+                isDir = YES;
+            }
+            isUnknown = YES;
         }
-        BOOL isLink = S_ISLNK(st.st_mode) ? YES : NO;
-        BOOL isDir = S_ISDIR(st.st_mode) ? YES : NO;
-        NSDictionary *item = @{
+
+        unsigned long long size = haveMetadata ? (unsigned long long)st.st_size : 0;
+        NSDate *date = haveMetadata ? [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)st.st_mtime] : nil;
+        NSMutableDictionary *item = [@{
             @"name": name,
             @"path": child,
             @"isDirectory": @(isDir),
             @"isSymlink": @(isLink),
-            @"size": @((unsigned long long)st.st_size),
-            @"modificationDate": [NSDate dateWithTimeIntervalSince1970:(NSTimeInterval)st.st_mtime],
-        };
+            @"isUnknown": @(isUnknown),
+            @"size": @(size),
+        } mutableCopy];
+        if (date) item[@"modificationDate"] = date;
         [result addObject:item];
     }
 
