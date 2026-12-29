@@ -48,6 +48,8 @@ Token 的持久化与安全：
 
 ## 3. 客户端 `scripts/device/wqfs_client.py`
 
+> 本地主副本在项目根目录 `E:\ipad jallbreak\scripts\device\wqfs_client.py`；为便于复制/存档，仓库内也保留一份 `testapp/scripts/device/wqfs_client.py`（内容相同，示例路径按项目根目录书写）。
+
 - 仅用 Python 3 标准库；默认 `--host 127.0.0.1 --port 8787`。
 - Token 用 `--token <TOKEN>` 或环境变量 `WQFS_TOKEN`；未提供会直接报错。
 - 全局选项（`--token`、`--usb`、`--udid`、`--json`、`--timeout`、`--host`、`--port`）可写在子命令前或后。
@@ -208,7 +210,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/aliases -Headers @
 | --- | --- |
 | `Source/WQDebugServer.h/.m` | 回环 HTTP/1.1 服务：Token、路由、JSON、路径解析、sandbox extension 生命周期 |
 | `Source/PCDebugViewController.h/.m` | “PC 调试接口”UIKit 页面（状态、开关、Token、复制命令、重建索引） |
-| `scripts/device/wqfs_client.py` | PC 客户端（`--usb` 自动转发、全部命令、`sync-names`） |
+| `scripts/device/wqfs_client.py`（仓库副本 `testapp/scripts/device/wqfs_client.py`） | PC 客户端（`--usb` 自动转发、全部命令、`sync-names`） |
 | `Source/WQCore.*` | `WQResolveContainerRoot` / `WQAcquireAccess` / `WQReleaseAccess` 等沙盒原语 |
 | `Source/WQIndex.*` | 容器/文件索引与搜索（`/api/containers`、`/api/search`、`/api/files`） |
 | `Source/AppNames.*` | 显示名与用户别名（`/api/aliases`） |

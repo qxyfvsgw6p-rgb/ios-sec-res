@@ -46,6 +46,7 @@
 - 名称解析顺序：用户别名 → LaunchServices（若可用）→ 内置 Apple/常见 App 名称表 → `group.`/`systemgroup.` 前缀剥离后再查 → identifier；仍然未知时才回退到 UUID。
 - 容器 identifier 优先从 iOS 27.2+ 的 `com.apple.containermanager.identity` xattr 解析，其次旧 `identifier` xattr，再次 container manager 的 path→identifier 枚举表；不再只依赖在 27.2 上不可读的旧属性。
 - 用户别名保存在 `Documents/container-aliases.json`，可通过 PC API `/api/aliases` 批量上传。内置关键词表覆盖常见 Apple App、系统 daemon、System Group（如 MobileGestalt Cache、Configuration Profiles/Supervision）以及常见第三方 App（含中文名）。
+- 可在 PC 上运行 `wqfs_client.py sync-names`：它解析 `pymobiledevice3 apps list` 的 `CFBundleDisplayName`、`Container` 与 `GroupContainers`，把 27.2 上 LaunchServices 无法提供的第三方 App/容器名称写入别名表；默认保留内置 Apple 中文名、只补充缺失别名。
 
 ### 文件枚举
 
