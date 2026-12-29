@@ -1202,6 +1202,7 @@ typedef WQDebugResponse * (^WQTargetsBlock)(NSArray<WQResolvedTarget *> *targets
         @"files": @(files),
         @"containersBuilt": @(containersBuilt),
         @"filesBuilt": @(filesBuilt),
+        @"filesTruncated": @(filesBuilt ? [index fileIndexTruncated] : NO),
     };
 }
 
@@ -1989,7 +1990,9 @@ typedef WQDebugResponse * (^WQTargetsBlock)(NSArray<WQResolvedTarget *> *targets
     if (!WQSetUserAliases(aliases, replace, &setError)) {
         return [self errorResponseForError:setError fallback:@"cannot save aliases" fallbackStatus:500];
     }
-    [[WQIndex shared] invalidate];
+    // Recompute titles/keywords in place instead of forcing a full container
+    // and file rescan; sync-names uploads hundreds of aliases.
+    [[WQIndex shared] refreshAliases];
     NSDictionary<NSString *, NSString *> *updated = WQCleanAliases(WQUserAliases());
     WQDebugLog(@"api aliases updated (%lu keys, replace=%d)", (unsigned long)updated.count, replace ? 1 : 0);
     return [WQDebugResponse jsonObject:@{

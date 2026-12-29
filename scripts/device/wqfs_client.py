@@ -818,14 +818,55 @@ def run_command(args, client: ApiClient) -> int:
 ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))")
 
 
+def _escape_invalid_json_backslashes(text: str) -> str:
+    """Make every backslash a valid JSON escape.
+
+    Some system apps carry names that are not valid UTF-8; after decoding with
+    errors='replace' a raw backslash can end up before U+FFFD, e.g. ``\\\ufffd``.
+    A literal backslash followed by a non-JSON escape character makes json.loads
+    reject the whole 3 MB apps payload. Escape only the invalid cases, preserving
+    valid ``\\n``, ``\\uXXXX``, ``\\\\`` and friends.
+    """
+    out = []
+    i = 0
+    n = len(text)
+    valid_simple = set('"\\/bfnrt')
+    hexdigits = set("0123456789abcdefABCDEF")
+    while i < n:
+        ch = text[i]
+        if ch != "\\":
+            out.append(ch)
+            i += 1
+            continue
+        if i + 1 >= n:
+            out.append("\\\\")
+            i += 1
+            continue
+        nxt = text[i + 1]
+        if nxt in valid_simple:
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        if nxt == "u" and i + 5 < n and all(c in hexdigits for c in text[i + 2:i + 6]):
+            out.append(ch)
+            out.append(nxt)
+            i += 2
+            continue
+        out.append("\\\\")
+        i += 1
+    return "".join(out)
+
+
 def sanitize_apps_output(text: str) -> str:
     """pymobiledevice3 emits colored output and a few non-JSON escapes such as
-    \\xa9 (from NSHumanReadableCopyright). Strip ANSI, turn \\xHH into \\u00HH
-    and relax a couple of other common escapes so json.loads can parse it."""
+    \\xa9 (from NSHumanReadableCopyright), plus invalid UTF-8 in some system app
+    names. Strip ANSI, turn \\xHH into \\u00HH, and escape invalid backslashes so
+    json.loads can parse it."""
     text = ANSI_ESCAPE_RE.sub("", text)
     text = text.replace("\x1b", "")
     text = re.sub(r"\\x([0-9a-fA-F]{2})", r"\\u00\1", text)
-    text = text.replace("\\'", "'")
+    text = _escape_invalid_json_backslashes(text)
     return text
 
 
@@ -885,6 +926,11 @@ def collect_app_records(payload) -> list:
             has_groups = isinstance(node.get("GroupContainers"), dict)
             if has_id or (has_name and (has_container or has_groups)):
                 display = _first_text(node.get("CFBundleDisplayName"), node.get("CFBundleName"))
+                # A few system apps carry non-UTF-8 names; decoding them would
+                # leave U+FFFD and create bogus aliases. Fall back to built-in
+                # names for those instead of recording a corrupted one.
+                if isinstance(display, str) and "\ufffd" in display:
+                    return
                 container = _first_path(
                     node.get("Container"), node.get("DataContainer"), node.get("DataContainerPath"),
                 )
@@ -954,6 +1000,13 @@ def run_sync_names(args, client: ApiClient) -> int:
     if args.udid:
         command += ["--udid", args.udid]
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    # Force the child interpreter to write UTF-8. Without this, the Windows
+    # console code page (e.g. GBK) makes Chinese/Japanese display names invalid
+    # UTF-8 when captured through a pipe.
+    child_env = os.environ.copy()
+    child_env["PYTHONIOENCODING"] = "utf-8"
+    child_env["PYTHONUTF8"] = "1"
+    child_env["NO_COLOR"] = "1"
     try:
         proc = subprocess.run(
             command,
@@ -962,6 +1015,7 @@ def run_sync_names(args, client: ApiClient) -> int:
             stderr=subprocess.PIPE,
             timeout=180,
             creationflags=creationflags,
+            env=child_env,
         )
     except OSError as exc:
         raise ClientError("无法运行 pymobiledevice3 apps list：%s" % exc) from None

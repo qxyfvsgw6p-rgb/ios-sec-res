@@ -138,7 +138,7 @@ cmd /c "type .\note.txt | .\.venv\Scripts\python.exe scripts\device\wqfs_client.
 - `write` / `mkdir` **不会创建缺失的父目录**（父目录不存在返回 404）。`copy` / `move` 的目标父目录必须存在，目标本身必须不存在（否则 409）；目录会递归处理；不允许把目标放进源目录内部。
 - `move` 在同一容器内用原子重命名；跨容器（含本 App 数据容器 ↔ App Group 等不同边界）时先复制、再删除源；若复制成功但删源失败会明确报错并保留副本。
 - `delete` / `rename` / `move` 拒绝操作真正的容器根（外部容器根、本 App 数据容器根、App Group 根）；`delete` 是递归删除且不可撤销。`copy` 允许以容器根为源（可用于备份）。
-- 别名键可以是 identifier（bundle/group id）或容器完整路径；值会覆盖/补充显示名。`--set KEY=` 传空值表示删除该键；不带 `--replace` 为合并。别名修改后服务端会清空 `WQIndex` 缓存。
+- 别名键可以是 identifier（bundle/group id）或容器完整路径；值会覆盖/补充显示名。`--set KEY=` 传空值表示删除该键；不带 `--replace` 为合并。别名修改后服务端会调用 `refreshAliases` 原地刷新已缓存的标题/关键词，不重新扫描容器与文件。
 - `sync-names` 运行 `python -m pymobiledevice3 apps list --type Any`（或 `--app-type` 指定 User/System/Hidden），自动清理 ANSI 颜色和 `\xHH` 之类非 JSON 转义后解析；把 App 的 `CFBundleIdentifier`、`Container` 路径、`GroupContainers` 的 group id/路径映射为显示名。默认**只补充缺失别名**（不覆盖已有别名），并跳过 `com.apple.*` / `group.com.apple.*` 以保留内置中文名称；用 `--overwrite` 覆盖、`--include-apple` 包含 Apple 项、`--dry-run` 只预览。需要 USB 连接与 Token。
 - `read` 只接受普通文件（目录/设备/FIFO 返回 400）；超过 128 MiB 返回 413。`list` 排序为目录在前、名称不区分大小写；`modificationDate` 为 UTC ISO8601（毫秒），同时提供 `modificationDateUnix`。
 - `search` 的 `q` 为空可匹配全部；`--content` 只扫描索引允许的小文本文件（单文件约 1 MiB 内）；`limit` 仅限制文件结果（容器不限制），`--limit 0` 表示不限。`scope=containers` 不会构建文件索引；`scope=files` 不返回容器。
@@ -164,7 +164,7 @@ curl.exe -s -H "X-WQ-Token: $env:WQFS_TOKEN" "http://127.0.0.1:8787/api/read?pat
 
 | 方法 | 路由 | 参数 / 请求体 | 成功响应（除注明外均为 JSON） | 说明 |
 | --- | --- | --- | --- | --- |
-| GET | `/api/ping` | 无 | `{ok, app:"WQFileBrowser", version, authenticated:true, port, index:{containers, files, containersBuilt, filesBuilt}}` | 不触发索引构建；`containers/files` 为已构建项数 |
+| GET | `/api/ping` | 无 | `{ok, app:"WQFileBrowser", version, authenticated:true, port, index:{containers, files, containersBuilt, filesBuilt, filesTruncated}}` | 不触发索引构建；`containers/files` 为已构建项数；`filesTruncated` 表示达到 500,000 项上限 |
 | GET | `/api/containers` | 无 | `{ok, containers:[{path, kind, identifier, title, keywords}], count}` | 使用 `WQIndex`，首次会扫描容器 |
 | GET | `/api/list` | `path` | `{ok, path, count, entries:[{name, path, isDirectory, isSymlink, isUnknown, size, modificationDate, modificationDateUnix}]}` | 目录项；`modificationDate` 为 UTC ISO8601，无元数据时为 `null` |
 | GET | `/api/read` | `path` | **原始字节**（`application/octet-stream`、`Content-Disposition`、`Content-Length`） | 仅普通文件；目录返回 400 JSON；文件 >128 MiB 返回 413 JSON |
@@ -177,12 +177,12 @@ curl.exe -s -H "X-WQ-Token: $env:WQFS_TOKEN" "http://127.0.0.1:8787/api/read?pat
 | GET | `/api/search` | `q`（可为空=全部）、`scope=all\|containers\|files`（默认 all）、`content=0\|1`（默认 0）、`limit`（默认 1000，0=不限） | `{ok, query, scope, content, limit, containers:[...], files:[...]}` | 容器项同 `/api/containers`；文件项同 `/api/files` 的条目；`scope=containers` 不构建文件索引；`content=1` 扫描小文本 |
 | GET | `/api/files` | `limit`（默认 1000，0=不限）、`offset`（默认 0） | `{ok, total, offset, limit, count, files:[...]}` | 分页查看 `WQIndex` 全部文件；首次会构建索引 |
 | GET | `/api/aliases` | 无 | `{ok, aliases:{key:value}, count}` | 读取 `Documents/container-aliases.json` |
-| POST | `/api/aliases` | JSON `{"aliases":{"key":"value",...},"replace":false}` | `{ok, aliases:{...}, count, replace}` | 默认合并；`replace:true` 整体替换；空值删除键；成功后 `[[WQIndex shared] invalidate]` |
+| POST | `/api/aliases` | JSON `{"aliases":{"key":"value",...},"replace":false}` | `{ok, aliases:{...}, count, replace}` | 默认合并；`replace:true` 整体替换；空值删除键；成功后调用 `refreshAliases` 原地刷新标题/关键词（不重扫容器/文件） |
 | GET | `/api/logs` | `tail`（默认 200；0=全部，最多 5000） | `{ok, path, tail, count, lines:[...]}` | 读取 `Documents/wqfs-debug.log` 非空行 |
 | GET | `/api/index` | `rebuild=1`（可选） | `{ok, rebuild, containers, files, containersBuilt, filesBuilt, index:{...}}` | 不带 `rebuild` 只报告状态不构建；`rebuild=1` 清空并构建容器+文件索引 |
 | 任意未知 | 其他路径 | — | `{ok:false, error}`，404 | 需先通过 Token 认证 |
 
-`/api/index` 与 `/api/ping` 的 `index` 摘要字段：`containers`（已建好的容器数）、`files`（已建好的文件数）、`containersBuilt`、`filesBuilt`。`/api/ping` 不会触发构建；`/api/files`、`/api/search`（按 scope）、`/api/index?rebuild=1` 会按需构建。
+`/api/index` 与 `/api/ping` 的 `index` 摘要字段：`containers`（已建好的容器数）、`files`（已建好的文件数）、`containersBuilt`、`filesBuilt`、`filesTruncated`。`/api/ping` 不会触发构建；`/api/files`、`/api/search`（按 scope）、`/api/index?rebuild=1` 会按需构建。文件索引上限 500,000 项，按 App 数据 → App Group → 系统容器 → PlugInKit 的顺序优先；达到上限时 `filesTruncated` 为 true。
 
 示例：设置别名（PowerShell；比手写 curl JSON 更稳妥）
 

@@ -67,12 +67,18 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (BOOL)hasContainerIndex;
 - (BOOL)hasFileIndex;
+- (BOOL)fileIndexTruncated;
 - (NSUInteger)containerCount;
 - (NSUInteger)fileCount;
 
 /// Drops cached container/file entries (e.g. after installing apps or changing
 /// aliases). Existing WQContainerInfo/WQFileEntry objects remain valid.
 - (void)invalidate;
+
+/// Recomputes cached titles and search keywords from the current user aliases,
+/// without rescanning containers or files. File entries keep their paths and
+/// metadata; only their container titles are refreshed.
+- (void)refreshAliases;
 
 /// Case-insensitive keyword search. File search matches names, full paths,
 /// container titles/identifiers and user aliases. content=YES additionally

@@ -271,10 +271,13 @@
     NSUInteger total = self.files.count;
     NSUInteger shown = [self visibleFiles].count;
     if (total == 0) return @"未发现可达文件或目录。";
+    NSString *truncation = [WQIndex shared].fileIndexTruncated
+        ? @"\n（已达到索引上限 500,000 项；优先包含 App 数据/App Group/系统容器，部分 PlugInKit 扩展容器可能未纳入文件索引。）"
+        : @"";
     if (query.length > 0) {
-        return [NSString stringWithFormat:@"匹配 %lu / 共 %lu 项（含目录）", (unsigned long)shown, (unsigned long)total];
+        return [NSString stringWithFormat:@"匹配 %lu / 共 %lu 项（含目录）%@", (unsigned long)shown, (unsigned long)total, truncation];
     }
-    return [NSString stringWithFormat:@"共 %lu 个可达文件与目录（含 Library、Documents 等）；输入关键词过滤。", (unsigned long)total];
+    return [NSString stringWithFormat:@"共 %lu 个可达文件与目录（含 Library、Documents 等）；输入关键词过滤。%@", (unsigned long)total, truncation];
 }
 
 - (UITableViewCell *)messageCellWithText:(NSString *)text showSpinner:(BOOL)showSpinner {

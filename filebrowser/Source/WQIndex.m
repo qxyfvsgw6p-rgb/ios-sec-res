@@ -9,7 +9,7 @@
 #import "WQCore.h"
 #import "WQUtils.h"
 
-static const NSUInteger kWQMaxIndexedFiles = 250000;
+static const NSUInteger kWQMaxIndexedFiles = 500000;
 static const NSUInteger kWQMaxIndexDepth = 32;
 static const unsigned long long kWQMaxContentSearchBytes = 1024ull * 1024ull;
 
@@ -82,6 +82,7 @@ static const unsigned long long kWQMaxContentSearchBytes = 1024ull * 1024ull;
 @property (nonatomic, strong) NSArray<WQFileEntry *> *fileCache;
 @property (nonatomic, assign) BOOL containerBuilt;
 @property (nonatomic, assign) BOOL fileBuilt;
+@property (nonatomic, assign) BOOL fileTruncated;
 @end
 
 @implementation WQIndex
@@ -116,6 +117,12 @@ static const unsigned long long kWQMaxContentSearchBytes = 1024ull * 1024ull;
     }
 }
 
+- (BOOL)fileIndexTruncated {
+    @synchronized (self) {
+        return self.fileTruncated;
+    }
+}
+
 - (NSUInteger)containerCount {
     @synchronized (self) {
         return self.containerCache.count;
@@ -134,6 +141,7 @@ static const unsigned long long kWQMaxContentSearchBytes = 1024ull * 1024ull;
         self.fileCache = @[];
         self.containerBuilt = NO;
         self.fileBuilt = NO;
+        self.fileTruncated = NO;
     }
 }
 
@@ -281,6 +289,65 @@ static NSString *WQKindLabel(NSString *kind) {
     }
 }
 
+- (void)refreshAliases {
+    @synchronized (self) {
+        if (!self.containerBuilt || self.containerCache.count == 0) return;
+
+        NSMutableArray<WQContainerInfo *> *updated = [NSMutableArray arrayWithCapacity:self.containerCache.count];
+        NSMutableDictionary<NSString *, WQContainerInfo *> *byPath = [NSMutableDictionary dictionaryWithCapacity:self.containerCache.count];
+        for (WQContainerInfo *info in self.containerCache) {
+            BOOL ownContainer = [info.kind hasPrefix:@"my"];
+            NSString *title = ownContainer ? info.title : WQDisplayNameForPath(info.path, info.identifier);
+            if (title.length == 0) {
+                title = info.identifier.length > 0 ? info.identifier : info.path.lastPathComponent;
+            }
+            NSMutableArray<NSString *> *keywords = nil;
+            NSArray<NSString *> *fromNames = WQSearchKeywordsForContainer(info.path, info.identifier);
+            keywords = [fromNames mutableCopy] ?: [NSMutableArray array];
+            for (NSString *extra in @[title, info.identifier ?: @"", info.path, WQKindLabel(info.kind)]) {
+                if (extra.length > 0 && ![keywords containsObject:extra]) [keywords addObject:extra];
+            }
+            WQContainerInfo *replacement = [[WQContainerInfo alloc] initWithPath:info.path
+                                                                           kind:info.kind
+                                                                     identifier:info.identifier
+                                                                          title:title
+                                                                       keywords:keywords];
+            [updated addObject:replacement];
+            byPath[info.path] = replacement;
+        }
+        [updated sortUsingComparator:^NSComparisonResult(WQContainerInfo *a, WQContainerInfo *b) {
+            NSComparisonResult r = [a.title localizedCaseInsensitiveCompare:b.title];
+            if (r != NSOrderedSame) return r;
+            return [a.path localizedCaseInsensitiveCompare:b.path];
+        }];
+        self.containerCache = updated;
+
+        if (self.fileBuilt && self.fileCache.count > 0) {
+            NSMutableArray<WQFileEntry *> *files = [NSMutableArray arrayWithCapacity:self.fileCache.count];
+            for (WQFileEntry *entry in self.fileCache) {
+                WQContainerInfo *info = byPath[entry.containerPath];
+                NSString *title = info.title.length > 0 ? info.title : entry.containerTitle;
+                if ([title isEqualToString:entry.containerTitle]) {
+                    [files addObject:entry];
+                    continue;
+                }
+                WQFileEntry *replacement = [[WQFileEntry alloc] initWithPath:entry.path
+                                                                        name:entry.name
+                                                               containerPath:entry.containerPath
+                                                              containerTitle:title
+                                                                 isDirectory:entry.isDirectory
+                                                                   isSymlink:entry.isSymlink
+                                                                   isUnknown:entry.isUnknown
+                                                                        size:entry.size
+                                                            modificationDate:entry.modificationDate];
+                [files addObject:replacement];
+            }
+            self.fileCache = files;
+        }
+        WQDebugLog(@"index: refreshed aliases for %lu containers", (unsigned long)updated.count);
+    }
+}
+
 #pragma mark - File index
 
 - (void)indexContainer:(WQContainerInfo *)container
@@ -354,17 +421,43 @@ static NSString *WQKindLabel(NSString *kind) {
     if (handle >= 0) WQReleaseAccess(handle);
 }
 
+static NSInteger WQKindPriority(NSString *kind) {
+    // User-facing data first. If the global budget is ever exhausted, the app
+    // data / App Group / system containers are all represented before the many
+    // PlugInKit extension containers.
+    NSDictionary<NSString *, NSNumber *> *priorities = @{
+        @"myfiles": @0,
+        @"myappdata": @1,
+        @"myappgroup": @2,
+        @"appdata": @3,
+        @"appgroup": @4,
+        @"systemgroup": @5,
+        @"internaldaemon": @6,
+        @"systemdata": @7,
+        @"pluginkit": @8,
+    };
+    return priorities[kind].integerValue;
+}
+
 - (NSArray<WQFileEntry *> *)buildFiles {
     NSArray<WQContainerInfo *> *containers = [self containers];
+    NSArray<WQContainerInfo *> *ordered = [containers sortedArrayUsingComparator:^NSComparisonResult(WQContainerInfo *a, WQContainerInfo *b) {
+        NSInteger pa = WQKindPriority(a.kind);
+        NSInteger pb = WQKindPriority(b.kind);
+        if (pa != pb) return pa < pb ? NSOrderedAscending : NSOrderedDescending;
+        NSComparisonResult r = [a.title localizedCaseInsensitiveCompare:b.title];
+        if (r != NSOrderedSame) return r;
+        return [a.path localizedCaseInsensitiveCompare:b.path];
+    }];
     NSMutableArray<WQFileEntry *> *result = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
     NSUInteger budget = kWQMaxIndexedFiles;
-    NSUInteger total = containers.count;
+    NSUInteger total = ordered.count;
 
-    for (NSUInteger i = 0; i < containers.count; i++) {
+    for (NSUInteger i = 0; i < ordered.count; i++) {
         if (budget == 0) break;
         @autoreleasepool {
-            [self indexContainer:containers[i] intoArray:result seen:seen budget:&budget];
+            [self indexContainer:ordered[i] intoArray:result seen:seen budget:&budget];
         }
         void (^progress)(NSUInteger, NSUInteger, NSUInteger) = self.buildProgress;
         if (progress) progress(i + 1, total, result.count);
@@ -374,6 +467,7 @@ static NSString *WQKindLabel(NSString *kind) {
     void (^progress)(NSUInteger, NSUInteger, NSUInteger) = self.buildProgress;
     if (progress && total == 0) progress(0, 0, result.count);
 
+    self.fileTruncated = (budget == 0);
     if (budget == 0) {
         WQDebugLog(@"index: truncated at %lu files (budget exhausted)", (unsigned long)result.count);
     } else {

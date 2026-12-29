@@ -46,6 +46,10 @@ typedef CFTypeRef (*sec_task_copy_value_for_entitlement_fn)(void *, CFStringRef,
 
 static pthread_mutex_t gAccessMutex = PTHREAD_MUTEX_INITIALIZER;
 
+// Defined in WQUtils.m. Declared here so the core can append timing lines to
+// Documents/wqfs-debug.log without importing UIKit.
+extern void WQDebugLog(NSString *format, ...);
+
 NSString *WQCanonicalPath(NSString *path) {
     if (path.length == 0) return path;
     NSString *result = [path stringByStandardizingPath];
@@ -509,6 +513,7 @@ static NSArray<NSString *> *gMCMPaths = nil;
 
 static void WQBuildMCMMapLocked(void) {
     if (gMCMPaths != nil) return;
+    NSTimeInterval mapStart = [NSDate timeIntervalSinceReferenceDate];
     NSMutableDictionary<NSString *, NSString *> *map = [NSMutableDictionary dictionary];
     NSMutableSet<NSString *> *paths = [NSMutableSet set];
 
@@ -566,6 +571,9 @@ static void WQBuildMCMMapLocked(void) {
 
     gMCMIdentifiers = [map copy];
     gMCMPaths = [paths.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    WQDebugLog(@"mcm map: %lu paths, %lu identifiers (%.2fs)",
+               (unsigned long)gMCMPaths.count, (unsigned long)gMCMIdentifiers.count,
+               [NSDate timeIntervalSinceReferenceDate] - mapStart);
     NSLog(@"[WQFileBrowser] MCM map: %lu paths, %lu identifiers",
           (unsigned long)gMCMPaths.count, (unsigned long)gMCMIdentifiers.count);
 }
@@ -710,12 +718,23 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
         return result;
     }
 
+    NSTimeInterval scanStart = [NSDate timeIntervalSinceReferenceDate];
     NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
-    uint64_t baseline = WQBaselineInode();
-    if (baseline > 0) {
-        NSArray<NSString *> *paths = WQPathLeak(parent, baseline + 1024);
-        for (NSString *path in paths ?: @[]) {
-            [candidates addObject:path];
+    BOOL usedPathleak = NO;
+    uint64_t baseline = 0;
+
+    // Container manager enumeration returns every container and its identifier
+    // in one pass. pathleak's inode scan is only a fallback for releases where
+    // MCM lists just the caller's own containers; running it unconditionally
+    // made a scan take minutes on a well-used device.
+    if (mcmPaths.count < 2) {
+        baseline = WQBaselineInode();
+        if (baseline > 0) {
+            usedPathleak = YES;
+            NSArray<NSString *> *paths = WQPathLeak(parent, baseline + 1024);
+            for (NSString *path in paths ?: @[]) {
+                [candidates addObject:path];
+            }
         }
     }
     for (NSString *path in mcmPaths) {
@@ -724,18 +743,31 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
 
     if (candidates.count == 0) {
         WQSetError(error, WQErrorScanFailed,
-                   baseline == 0 ? @"无法创建 inode baseline 临时文件。"
-                                 : @"pathleak 与 container manager 都没有找到容器。");
+                   baseline == 0 && !usedPathleak ? @"container manager 与 pathleak 都没有找到容器。"
+                                                   : @"pathleak 与 container manager 都没有找到容器。");
         return nil;
     }
 
+    NSDictionary<NSString *, NSString *> *identifierMap = WQMCMPathIdentifierMap();
+    NSUInteger verified = 0;
     for (NSString *child in candidates) {
-        int64_t handle = WQAcquireAccess(child, NULL);
-        if (handle < 0) continue;
-        NSString *identifier = WQContainerIdentifierForPath(child);
-        if (identifier.length == 0) identifier = @"";
+        NSString *canonical = WQCanonicalPath(child);
+        NSString *identifier = identifierMap[canonical] ?: @"";
+        if (identifier.length == 0) {
+            // No identifier from MCM: acquire the extension to read the
+            // identity xattr (and to prove that this path is reachable).
+            int64_t handle = WQAcquireAccess(child, NULL);
+            if (handle < 0) continue;
+            identifier = WQContainerIdentifierForPath(child);
+            if (identifier.length == 0) identifier = @"";
+            WQReleaseAccess(handle);
+            verified++;
+        }
         [result addObject:@{@"path": child, @"identifier": identifier}];
-        WQReleaseAccess(handle);
     }
+    WQDebugLog(@"scan %@: %lu containers in %.2fs (mcm=%lu, pathleak=%d, verified=%lu)",
+               parent.lastPathComponent, (unsigned long)result.count,
+               [NSDate timeIntervalSinceReferenceDate] - scanStart,
+               (unsigned long)mcmPaths.count, usedPathleak ? 1 : 0, (unsigned long)verified);
     return result;
 }
