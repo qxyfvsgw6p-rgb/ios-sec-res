@@ -102,6 +102,7 @@
 
 - (UIStackView *)buttonRow:(NSArray<UIButton *> *)buttons {
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:buttons];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
     row.axis = UILayoutConstraintAxisHorizontal;
     row.distribution = UIStackViewDistributionFillEqually;
     row.alignment = UIStackViewAlignmentFill;
@@ -193,11 +194,13 @@
     ]];
 
     self.statusLabel = [[UILabel alloc] init];
+    self.statusLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.statusLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     self.statusLabel.textColor = [UIColor labelColor];
     self.statusLabel.text = @"已停止";
 
     self.serverSwitch = [[UISwitch alloc] init];
+    self.serverSwitch.translatesAutoresizingMaskIntoConstraints = NO;
     self.serverSwitch.onTintColor = [UIColor systemGreenColor];
     self.serverSwitch.accessibilityLabel = @"启用 PC 调试服务";
     [self.serverSwitch addTarget:self
@@ -207,16 +210,19 @@
     UIStackView *statusRow = [[UIStackView alloc] initWithArrangedSubviews:@[
         self.statusDot, self.statusLabel, self.serverSwitch
     ]];
+    statusRow.translatesAutoresizingMaskIntoConstraints = NO;
     statusRow.axis = UILayoutConstraintAxisHorizontal;
     statusRow.alignment = UIStackViewAlignmentCenter;
     statusRow.spacing = 10;
 
     self.endpointLabel = [[UILabel alloc] init];
+    self.endpointLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.endpointLabel.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightRegular];
     self.endpointLabel.textColor = [UIColor secondaryLabelColor];
     self.endpointLabel.numberOfLines = 0;
 
     self.errorLabel = [[UILabel alloc] init];
+    self.errorLabel.translatesAutoresizingMaskIntoConstraints = NO;
     self.errorLabel.font = [UIFont systemFontOfSize:13];
     self.errorLabel.textColor = [UIColor systemRedColor];
     self.errorLabel.numberOfLines = 0;
@@ -428,11 +434,14 @@
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"重置" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        (void)action;
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!strongSelf) return;
         [[WQDebugServer shared] invalidateToken];
         [strongSelf refreshState];
-        WQShowAlert(strongSelf, @"Token 已重置", @"旧 Token 已失效；请重新复制 Token 或客户端命令。");
+        WQAfterDelay(0.12, ^{
+            WQShowAlert(strongSelf, @"Token 已重置", @"旧 Token 已失效；请重新复制 Token 或客户端命令。");
+        });
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }

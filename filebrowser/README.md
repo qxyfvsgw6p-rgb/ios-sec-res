@@ -29,10 +29,10 @@
 
 - **我的文件**：本 App 的 Documents（可见于“文件”App，并作为“导出”目的地）。
 - **我的 App Group**：本 App 的 App Group 容器。
-- **App 数据容器**：`/private/var/mobile/Containers/Data/Application/<UUID>`，用 pathleak 枚举 + 逐容器 extension。
-- **App Group 容器**：`/private/var/mobile/Containers/Shared/AppGroup`（直接取得父目录 extension 后列出）。
+- **App 数据容器**：`/private/var/mobile/Containers/Data/Application/<UUID>`，pathleak + container manager 枚举 + 逐容器 extension。
+- **App Group 容器**：`/private/var/mobile/Containers/Shared/AppGroup`（直接取得父目录 extension 后列出，并用 container manager 结果补充）。
 - **System 数据容器**：`/private/var/containers/Data/System`。
-- **System Group 容器**：`/private/var/containers/Shared/SystemGroup`（pathleak + 逐容器 extension）。
+- **System Group 容器**：`/private/var/containers/Shared/SystemGroup`（pathleak + container manager + 逐容器 extension）。
 - **内部 daemon 容器**：`/private/var/mobile/Containers/Data/InternalDaemon`。
 - **PlugInKit 容器**：`/private/var/mobile/Containers/Data/PluginKitPlugin`。
 - **打开路径…**：手动输入已知目录或文件路径，例如一个特定 App 数据容器的完整路径或其 `Library`/`Documents` 子路径。
@@ -109,10 +109,14 @@ codesign --force --sign - --timestamp=none \
 - `WQCore.m` 实现 worse_query：在 App Group 的 `Library/Caches` 临时放 symlink，向 container manager 查询 group 的 Caches part，消费得到的 sandbox extension，然后恢复 Caches 目录。所有获取操作串行化。
 - 文件浏览器以 `WQSession` 持有一个容器 root 的 extension handle；该 root 下的所有子目录、详情页、编辑器共享它，最后一个引用释放时归还。
 - 容器枚举：
-  - 父目录可被 extension 覆盖时（AppGroup、System Data），直接列出；
-  - 父目录不可覆盖时（App 数据、SystemGroup、InternalDaemon、PluginKit），用 `pathleak` 暴力 inode + `fsgetpath` 找子路径，再逐个获取 extension；以 App 临时目录里的新文件 inode 作为枚举上界（Regitela 同款思路）。
+  - 父目录可被 extension 覆盖时（AppGroup、System Data），直接列出；同时合并 container manager 按 class 枚举出的路径；
+  - 父目录不可覆盖时（App 数据、SystemGroup、InternalDaemon、PluginKit），用 `pathleak` 暴力 inode + `fsgetpath` 找子路径，并合并 container manager 枚举结果，再逐个获取 extension；以 App 临时目录里的新文件 inode 作为 pathleak 上界（Regitela 同款思路）。
+  - container manager 枚举遍历 class 0–14（`container_query_iterate_results_sync`），既补充容器路径，也建立 path→identifier 映射；这个映射与 `com.apple.containermanager.identity`（iOS 27.2+）/旧 `identifier` xattr 一起用于显示名称，不再只依赖在 27.2 上不可读的旧属性。
+- 名称解析：用户别名 → LaunchServices（若可用）→ 内置 Apple/常见 App 名称表（含中文关键词）→ group/systemgroup 前缀剥离与父 identifier 回退 → identifier；仍未知才回退 UUID。实际安装了 iLoader 时 App Group 可能带 Team ID 后缀（例如 `group.com.iosaresearch.wqfilebrowser.<TeamID>`）；App 从签名 entitlement 动态读取实际可用的组，而不是硬编码。
+- 目录枚举与索引：`WQListDirectory` 用 `opendir`/`readdir`，`lstat` 失败时尝试 `stat`/`opendir` 并按“元数据不可读”列出，不再跳过该条目；`WQIndex` 递归遍历所有容器（含 `Library`、`Documents`、隐藏文件），全局搜索和 PC API 共用同一索引。索引默认最多 250,000 项，避免极端情况下耗尽内存。
 - 复制采用“暂存”语义：复制时把内容放进 `Documents/.Clipboard`，粘贴时再复制到目标容器，这样离开源容器、释放其 extension 后仍可粘贴。
 - App Group 的 `Library/Caches` 由 worse_query 临时占用并重建为空目录；这是公开 PoC 的行为。本 App 不使用该 Caches 保存用户数据。
+- PC 调试接口只监听 `127.0.0.1:8787`，PC 通过 `pymobiledevice3 usbmux forward` 走 USB 访问；所有 `/api/*` 路由都要求随机 Token。测试/调试结束可在页面关闭；App 进入后台会挂起连接。客户端为 `scripts/device/wqfs_client.py`，详见 [PC_DEBUG.md](PC_DEBUG.md)。
 
 ## 许可与致谢
 

@@ -280,6 +280,7 @@ static void WQBuildKnownNames(void) {
         @[@"com.amazon.Amazon", @"Amazon", @"亚马逊,amazon,购物,电商,kindle"],
         @[@"com.reddit.Reddit", @"Reddit", @"reddit,论坛,社区,帖子,社交"],
         @[@"com.linkedin.LinkedIn", @"LinkedIn", @"领英,linkedin,职场,招聘,社交,职业"],
+        @[@"com.github.stormbreaker.prod", @"GitHub", @"github,代码,仓库,git,编程,开发,issues,prs,开发工具"],
         @[@"com.openai.chat", @"ChatGPT", @"聊天,ai,人工智能,openai,chatgpt,gpt,助手,问答"],
         @[@"com.anthropic.claude", @"Claude", @"聊天,ai,人工智能,anthropic,claude,助手,问答"],
         @[@"com.deepseek.chat", @"DeepSeek", @"深度求索,聊天,ai,人工智能,deepseek,助手,问答,大模型"],

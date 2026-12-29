@@ -83,13 +83,15 @@ $py = ".\.venv\Scripts\python.exe"
 
 # 读文件：--out 保存到本地（推荐；原子替换，二进制安全）
 & $py scripts\device\wqfs_client.py --usb --token <TOKEN> read /private/var/mobile/Containers/Data/Application/<UUID>/Documents/db.sqlite --out .\db.sqlite
-# 不带 --out 时原始字节写 stdout（二进制安全；PowerShell 5.1 的 > 会转码，建议用 --out 或 cmd /c 重定向）
-& $py scripts\device\wqfs_client.py --usb --token <TOKEN> read /private/var/mobile/Containers/Data/Application/<UUID>/Documents/a.txt > a.bin
+# 不带 --out 时原始字节写 stdout（二进制安全）。注意 PowerShell 5.1 的 > 会按文本转码，
+# 二进制请用 --out；确需重定向可用 PowerShell 7 或 cmd /c 的 >。
+& $py scripts\device\wqfs_client.py --usb --token <TOKEN> read /private/var/mobile/Containers/Data/Application/<UUID>/Documents/a.txt --out .\a.txt
 
 # 写文件（覆盖已有文件；不创建缺失的父目录）
 & $py scripts\device\wqfs_client.py --usb --token <TOKEN> write /private/var/mobile/Containers/Data/Application/<UUID>/Documents/note.txt --content "hello"
 & $py scripts\device\wqfs_client.py --usb --token <TOKEN> write /private/var/mobile/Containers/Data/Application/<UUID>/Documents/blob.bin --file .\blob.bin
-Get-Content -Raw .\note.txt | & $py scripts\device\wqfs_client.py --usb --token <TOKEN> write /private/var/mobile/Containers/Data/Application/<UUID>/Documents/note2.txt --stdin
+# --stdin 读取标准输入的原始字节；中文/二进制建议用 --file，避免 PowerShell 管道转码
+cmd /c "type .\note.txt | .\.venv\Scripts\python.exe scripts\device\wqfs_client.py --token <TOKEN> write /private/var/mobile/Containers/Data/Application/<UUID>/Documents/note2.txt --stdin"
 
 # 新建目录（父目录必须存在）
 & $py scripts\device\wqfs_client.py --usb --token <TOKEN> mkdir /private/var/mobile/Containers/Data/Application/<UUID>/Documents/newdir
@@ -180,13 +182,14 @@ curl.exe -s -H "X-WQ-Token: $env:WQFS_TOKEN" "http://127.0.0.1:8787/api/read?pat
 
 `/api/index` 与 `/api/ping` 的 `index` 摘要字段：`containers`（已建好的容器数）、`files`（已建好的文件数）、`containersBuilt`、`filesBuilt`。`/api/ping` 不会触发构建；`/api/files`、`/api/search`（按 scope）、`/api/index?rebuild=1` 会按需构建。
 
-示例：设置别名
+示例：设置别名（PowerShell；比手写 curl JSON 更稳妥）
 
 ```powershell
-curl.exe -s -X POST -H "X-WQ-Token: $env:WQFS_TOKEN" -H "Content-Type: application/json" `
-  --data '{\"aliases\":{\"com.example.app\":\"示例 App\",\"/private/var/mobile/Containers/Data/Application/<UUID>\":\"示例容器\"},\"replace\":false}' `
-  http://127.0.0.1:8787/api/aliases
+$body = @{ aliases = @{ "com.example.app" = "示例 App"; "/private/var/mobile/Containers/Data/Application/<UUID>" = "示例容器" }; replace = $false } | ConvertTo-Json -Depth 4
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/aliases -Headers @{ "X-WQ-Token" = $env:WQFS_TOKEN } -ContentType "application/json; charset=utf-8" -Body ([Text.Encoding]::UTF8.GetBytes($body))
 ```
+
+也可以直接用客户端：`aliases --set "com.example.app=示例 App" --set "/private/var/mobile/Containers/Data/Application/<UUID>=示例容器"`。
 
 ## 5. 安全与调试注意
 
