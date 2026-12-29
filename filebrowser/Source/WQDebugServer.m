@@ -1338,7 +1338,16 @@ typedef WQDebugResponse * (^WQTargetsBlock)(NSArray<WQResolvedTarget *> *targets
 
     NSString *canonicalRoot = WQCanonicalPath(root);
     if (canonicalRoot.length == 0) canonicalRoot = root;
-    if (![canonical isEqualToString:canonicalRoot] && !WQIsPathInside(canonical, canonicalRoot)) {
+    BOOL insideRoot = [canonical isEqualToString:canonicalRoot] || WQIsPathInside(canonical, canonicalRoot);
+    if (!insideRoot) {
+        NSString *prefix = [canonicalRoot hasSuffix:@"/"] ? canonicalRoot : [canonicalRoot stringByAppendingString:@"/"];
+        BOOL lexicalInside = [canonical hasPrefix:prefix];
+        WQDebugLog(@"resolve containment mismatch: path=%@ root=%@ stdPath=%@ stdRoot=%@ legacy=%d lexical=%d",
+                   canonical, canonicalRoot, [canonical stringByStandardizingPath],
+                   [canonicalRoot stringByStandardizingPath], (int)insideRoot, (int)lexicalInside);
+        insideRoot = lexicalInside;
+    }
+    if (!insideRoot) {
         if (error) *error = WQDebugError(403, @"path is outside the resolved container root");
         return nil;
     }
