@@ -638,6 +638,8 @@ static void WQBuildMCMMapLocked(void) {
 
     container_query_create_fn create = (container_query_create_fn)dlsym(mgr, "container_query_create");
     container_query_set_class_fn setClass = (container_query_set_class_fn)dlsym(mgr, "container_query_set_class");
+    container_query_set_flags_fn setFlags =
+        (container_query_set_flags_fn)dlsym(mgr, "container_query_operation_set_flags");
     container_query_iterate_results_sync_fn iterate =
         (container_query_iterate_results_sync_fn)dlsym(mgr, "container_query_iterate_results_sync");
     container_query_free_fn freeQuery = (container_query_free_fn)dlsym(mgr, "container_query_free");
@@ -648,34 +650,57 @@ static void WQBuildMCMMapLocked(void) {
         (container_object_get_identifier_fn)dlsym(mgr, "container_object_get_identifier");
     if (!getIdentifier) getIdentifier = (container_object_get_identifier_fn)dlsym(mgr, "container_result_get_identifier");
 
+    WQDebugLog(@"mcm symbols: create=%d setClass=%d setFlags=%d iterate=%d free=%d getPath=%d getID=%d",
+               create != NULL, setClass != NULL, setFlags != NULL, iterate != NULL,
+               freeQuery != NULL, getPath != NULL, getIdentifier != NULL);
+
     if (create && setClass && iterate && freeQuery && getPath) {
-        for (uint64_t cls = 0; cls <= 14; cls++) {
-            void *query = create();
-            if (!query) continue;
-            setClass(query, cls);
-            @try {
-                iterate(query, ^bool(void *object) {
-                    const char *path = object ? getPath(object) : NULL;
-                    if (!path || !path[0]) return true;
-                    NSString *pathString = [NSString stringWithUTF8String:path];
-                    if (pathString.length == 0) return true;
-                    NSString *canonical = WQCanonicalPath(pathString);
-                    if (canonical.length == 0) return true;
-                    [paths addObject:canonical];
-                    if (getIdentifier) {
-                        const char *ident = getIdentifier(object);
-                        if (ident && ident[0]) {
-                            NSString *identifier = [NSString stringWithUTF8String:ident];
-                            if (identifier.length > 0) map[canonical] = identifier;
+        // The default query flags sometimes return no containers on iOS 27.2;
+        // try the metadata-only and standard read-write flag sets before
+        // falling back to the expensive pathleak inode scan.
+        const uint64_t flagCandidates[] = { 0, 0x0000000100000000ULL, 0x0000008000000000ULL };
+        for (size_t flagIndex = 0; flagIndex < sizeof(flagCandidates) / sizeof(flagCandidates[0]); flagIndex++) {
+            if (paths.count > 0) break;
+            if (flagCandidates[flagIndex] != 0 && !setFlags) continue;
+            for (uint64_t cls = 0; cls <= 14; cls++) {
+                void *query = create();
+                if (!query) continue;
+                setClass(query, cls);
+                if (flagCandidates[flagIndex] != 0) setFlags(query, flagCandidates[flagIndex]);
+                __block NSUInteger classCount = 0;
+                @try {
+                    iterate(query, ^bool(void *object) {
+                        const char *path = object ? getPath(object) : NULL;
+                        if (!path || !path[0]) return true;
+                        classCount++;
+                        NSString *pathString = [NSString stringWithUTF8String:path];
+                        if (pathString.length == 0) return true;
+                        NSString *canonical = WQCanonicalPath(pathString);
+                        if (canonical.length == 0) return true;
+                        [paths addObject:canonical];
+                        if (getIdentifier) {
+                            const char *ident = getIdentifier(object);
+                            if (ident && ident[0]) {
+                                NSString *identifier = [NSString stringWithUTF8String:ident];
+                                if (identifier.length > 0) map[canonical] = identifier;
+                            }
                         }
-                    }
-                    return true;
-                });
-            } @catch (NSException *exception) {
-                NSLog(@"[WQFileBrowser] MCM class %llu enumeration failed: %@",
-                      (unsigned long long)cls, exception.reason);
+                        return true;
+                    });
+                } @catch (NSException *exception) {
+                    WQDebugLog(@"mcm class %llu flags %llu failed: %@",
+                               (unsigned long long)cls, (unsigned long long)flagCandidates[flagIndex],
+                               exception.reason ?: @"exception");
+                }
+                if (classCount > 0) {
+                    WQDebugLog(@"mcm class %llu flags 0x%llx: %lu results",
+                               (unsigned long long)cls, (unsigned long long)flagCandidates[flagIndex],
+                               (unsigned long)classCount);
+                }
+                freeQuery(query);
             }
-            freeQuery(query);
+            WQDebugLog(@"mcm flags 0x%llx pass: %lu paths",
+                       (unsigned long long)flagCandidates[flagIndex], (unsigned long)paths.count);
         }
     }
     dlclose(mgr);
@@ -841,6 +866,13 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
     if (mcmPaths.count < 2) {
         usedPathleak = YES;
         NSArray<NSString *> *paths = WQPathLeakCachedForParent(parent);
+        if (paths.count == 0) {
+            // Different container parents can live on a different APFS volume
+            // (different fsid); the shared cache scans one volume. Fall back to
+            // a parent-specific scan with the right fsid.
+            uint64_t baseline = WQBaselineInode();
+            if (baseline > 0) paths = WQPathLeak(parent, baseline + 1024);
+        }
         for (NSString *path in paths ?: @[]) {
             [candidates addObject:path];
         }
