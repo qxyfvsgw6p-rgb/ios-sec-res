@@ -101,7 +101,7 @@
         header.frame = CGRectMake(0, 0, width, 52);
         self.scopeControl.frame = CGRectMake(16, 8, MAX(0, width - 32), 36);
         self.tableView.tableHeaderView = header;
-    } else if (CGRectIsEmpty(self.scopeControl.frame)) {
+    } else if (self.scopeControl.frame.size.width <= 0.5 || self.scopeControl.frame.size.height <= 0.5) {
         self.scopeControl.frame = CGRectMake(16, 8, MAX(0, width - 32), 36);
     }
 }
