@@ -658,9 +658,13 @@ static void WQBuildMCMMapLocked(void) {
         // The default query flags sometimes return no containers on iOS 27.2;
         // try the metadata-only and standard read-write flag sets before
         // falling back to the expensive pathleak inode scan.
-        const uint64_t flagCandidates[] = { 0, 0x0000000100000000ULL, 0x0000008000000000ULL };
+        const uint64_t flagCandidates[] = {
+            0,
+            0x0000000100000000ULL, // metadata-only
+            0x0000008000000000ULL, // standard read/write
+            0x000000A300000000ULL, // include info/creator style
+        };
         for (size_t flagIndex = 0; flagIndex < sizeof(flagCandidates) / sizeof(flagCandidates[0]); flagIndex++) {
-            if (paths.count > 0) break;
             if (flagCandidates[flagIndex] != 0 && !setFlags) continue;
             for (uint64_t cls = 0; cls <= 14; cls++) {
                 void *query = create();
