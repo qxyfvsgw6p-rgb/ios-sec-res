@@ -280,6 +280,10 @@ static void WQBuildKnownNames(void) {
         @[@"com.amazon.Amazon", @"Amazon", @"亚马逊,amazon,购物,电商,kindle"],
         @[@"com.reddit.Reddit", @"Reddit", @"reddit,论坛,社区,帖子,社交"],
         @[@"com.linkedin.LinkedIn", @"LinkedIn", @"领英,linkedin,职场,招聘,社交,职业"],
+        @[@"com.openai.chat", @"ChatGPT", @"聊天,ai,人工智能,openai,chatgpt,gpt,助手,问答"],
+        @[@"com.anthropic.claude", @"Claude", @"聊天,ai,人工智能,anthropic,claude,助手,问答"],
+        @[@"com.deepseek.chat", @"DeepSeek", @"深度求索,聊天,ai,人工智能,deepseek,助手,问答,大模型"],
+        @[@"com.mojang.minecraftpe", @"Minecraft", @"我的世界,游戏,minecraft,沙盒,方块,mojang,建造"],
 
         // ---- Shell / terminal and this app --------------------------------
         @[@"app.ish.iSH", @"iSH", @"iSH,shell,终端,命令行,linux,模拟器,alpine,terminal"],
@@ -363,18 +367,39 @@ NSString *WQStripGroupIdentifierPrefix(NSString *identifier) {
     return nil;
 }
 
-// Longest known identifier that equals `identifier` or is a dot-delimited
-// parent of it. Never walks up to bare top-level components like "com".
-static NSString *WQLookupKnownNameOrParent(NSString *identifier) {
+static NSString *WQLookupKnownExactName(NSString *identifier) {
+    return identifier.length > 0 ? gKnownNames[identifier] : nil;
+}
+
+// Longest known dot-delimited parent of `identifier`. Bare top-level
+// components ("com", "apple", ...) are never matched: a candidate parent must
+// still contain a dot (at least two components).
+static NSString *WQLookupKnownParentName(NSString *identifier) {
     NSString *candidate = identifier;
     while (candidate.length > 0) {
-        NSString *name = gKnownNames[candidate];
-        if (name.length > 0) return name;
         NSRange dot = [candidate rangeOfString:@"." options:NSBackwardsSearch];
         if (dot.location == NSNotFound || dot.location == 0) break;
         candidate = [candidate substringToIndex:dot.location];
+        if ([candidate rangeOfString:@"."].location == NSNotFound) break;
+        NSString *name = gKnownNames[candidate];
+        if (name.length > 0) return name;
     }
     return nil;
+}
+
+// Exact match first, then the longest known parent. Used for group suffixes.
+static NSString *WQLookupKnownNameOrParent(NSString *identifier) {
+    NSString *name = WQLookupKnownExactName(identifier);
+    if (name.length > 0) return name;
+    return WQLookupKnownParentName(identifier);
+}
+
+NSString *WQKnownExactNameForIdentifier(NSString *identifier) {
+    if (identifier.length == 0) return nil;
+    WQEnsureKnownNamesLoaded();
+    NSString *key = WQTrimmedKnownString(identifier);
+    if (key.length == 0) return nil;
+    return WQLookupKnownExactName(key);
 }
 
 NSString *WQKnownNameForIdentifier(NSString *identifier) {
@@ -383,20 +408,28 @@ NSString *WQKnownNameForIdentifier(NSString *identifier) {
     NSString *key = WQTrimmedKnownString(identifier);
     if (key.length == 0) return nil;
 
-    // 1. Exact identifier.
-    NSString *name = gKnownNames[key];
+    // 1. Exact identifier (known exact ids always win).
+    NSString *name = WQLookupKnownExactName(key);
     if (name.length > 0) return name;
 
     // 2. group./systemgroup. identifiers: resolve the stripped suffix, then
-    //    the suffix's longest known parent (e.g. group.com.tencent.xin.Foo).
-    NSString *current = key;
-    NSString *suffix = nil;
-    while ((suffix = WQStripGroupIdentifierPrefix(current)) != nil) {
-        name = WQLookupKnownNameOrParent(suffix);
-        if (name.length > 0) return name;
-        current = suffix;
+    //    its longest known parent (e.g. group.com.tencent.xin.Foo).
+    NSString *suffix = WQStripGroupIdentifierPrefix(key);
+    if (suffix != nil) {
+        NSString *current = key;
+        while ((suffix = WQStripGroupIdentifierPrefix(current)) != nil) {
+            name = WQLookupKnownNameOrParent(suffix);
+            if (name.length > 0) return name;
+            current = suffix;
+        }
+        return nil;
     }
-    return nil;
+
+    // 3. Other identifiers: longest known parent, e.g. PluginKit / extension
+    //    ids (com.tencent.xin.ShareExtension) and iLoader instance ids
+    //    (com.iosaresearch.wqfilebrowser.534NAW8TFA). Bare components such as
+    //    "com" or "apple" are never matched.
+    return WQLookupKnownParentName(key);
 }
 
 static void WQAppendKnownKeywords(NSMutableArray<NSString *> *result,
@@ -411,8 +444,9 @@ static void WQAppendKnownKeywords(NSMutableArray<NSString *> *result,
     }
 }
 
-// Adds the known keywords of every known dot-delimited parent of `identifier`.
-// Used only for group suffixes, mirroring WQKnownNameForIdentifier().
+// Adds the known keywords of every dot-delimited parent of `identifier`,
+// mirroring the parent fallback in WQKnownNameForIdentifier(). Bare top-level
+// components ("com", "apple", ...) are skipped.
 static void WQAppendKnownParentKeywords(NSMutableArray<NSString *> *result,
                                         NSMutableSet<NSString *> *seen,
                                         NSString *identifier) {
@@ -421,6 +455,7 @@ static void WQAppendKnownParentKeywords(NSMutableArray<NSString *> *result,
         NSRange dot = [candidate rangeOfString:@"." options:NSBackwardsSearch];
         if (dot.location == NSNotFound || dot.location == 0) break;
         candidate = [candidate substringToIndex:dot.location];
+        if ([candidate rangeOfString:@"."].location == NSNotFound) break;
         WQAppendKnownKeywords(result, seen, candidate);
     }
 }
@@ -434,11 +469,13 @@ NSArray<NSString *> *WQKnownKeywordsForIdentifier(NSString *identifier) {
     NSMutableArray<NSString *> *result = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
 
-    // Exact identifier first.
+    // Exact identifier first, then its known parents (so extension ids such as
+    // com.tencent.xin.ShareExtension inherit WeChat's keywords).
     WQAppendKnownKeywords(result, seen, key);
+    WQAppendKnownParentKeywords(result, seen, key);
 
     // For group./systemgroup. identifiers also include the stripped suffixes
-    // and any known parent of each suffix.
+    // and their known parents.
     NSString *current = key;
     NSString *suffix = nil;
     while ((suffix = WQStripGroupIdentifierPrefix(current)) != nil) {

@@ -10,9 +10,13 @@
 //
 // Resolution summary:
 //   identifier: user alias (exact) -> LaunchServices (exact) -> built-in
-//               (exact) -> for `group.`/`systemgroup.` identifiers: user
-//               alias / LaunchServices / built-in for the stripped suffix and
-//               its known parents, formatted as "<Name> (Group)".
+//               (exact). For `group.`/`systemgroup.` identifiers: user alias /
+//               LaunchServices / built-in for the stripped suffix and its
+//               known parents, formatted as "<Name> (Group)". For other
+//               identifiers: longest known dot-delimited parent, so extension
+//               and iLoader instance ids (com.tencent.xin.ShareExtension,
+//               com.iosaresearch.wqfilebrowser.534NAW8TFA) resolve through
+//               their app; bare top-level components are never matched.
 //   path:       canonical path alias -> identifier resolution (uses the
 //               identifier argument, or the container xattr when it is empty).
 //   aliases:    Documents/container-aliases.json, a UTF-8 JSON object mapping
@@ -78,8 +82,8 @@ static NSString *WQNameFromBundleURL(NSURL *bundleURL) {
     if (![bundleURL isKindOfClass:[NSURL class]]) return nil;
     NSString *bundlePath = bundleURL.path;
     if (bundlePath.length == 0) return nil;
-    NSURL *infoURL = [bundleURL URLByAppendingPathComponent:@"Info.plist"];
-    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:infoURL];
+    NSString *infoPath = [bundlePath stringByAppendingPathComponent:@"Info.plist"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
     if (![info isKindOfClass:[NSDictionary class]]) return nil;
     NSString *name = WQTrimmedNonEmptyString(info[@"CFBundleDisplayName"]);
     if (name.length == 0) {
@@ -237,19 +241,28 @@ static NSString *WQLaunchServicesNameForIdentifier(NSString *identifier) {
     return result;
 }
 
-// Longest value in `map` whose key equals `identifier` or is a dot-delimited
-// parent of it. Used only for group suffixes so that e.g.
-// group.com.tencent.xin.ShareExtension can reuse an alias/name for
-// com.tencent.xin. Never matches bare top-level components like "com".
-static NSString *WQLookupLongestParentValue(NSDictionary<NSString *, NSString *> *map, NSString *identifier) {
-    if (map.count == 0 || identifier.length == 0) return nil;
+// Resolves an identifier through its dot-delimited parents, longest first,
+// never matching bare top-level components ("com", "apple", ...). At each
+// parent level a user alias wins over a LaunchServices name, which wins over
+// the built-in exact name. Used so extension/instance ids such as
+// com.tencent.xin.ShareExtension or com.iosaresearch.wqfilebrowser.534NAW8TFA
+// resolve through their app. Returns nil when no parent yields a value.
+static NSString *WQResolveParentIdentifier(NSString *identifier,
+                                           NSDictionary<NSString *, NSString *> *aliases) {
+    if (identifier.length == 0) return nil;
     NSString *candidate = identifier;
     while (candidate.length > 0) {
-        NSString *value = WQTrimmedNonEmptyString(map[candidate]);
-        if (value.length > 0) return value;
         NSRange dot = [candidate rangeOfString:@"." options:NSBackwardsSearch];
         if (dot.location == NSNotFound || dot.location == 0) break;
         candidate = [candidate substringToIndex:dot.location];
+        if ([candidate rangeOfString:@"."].location == NSNotFound) break;
+
+        NSString *alias = WQTrimmedNonEmptyString(aliases[candidate]);
+        if (alias.length > 0) return alias;
+        NSString *name = WQTrimmedNonEmptyString(gWorkspaceAppNames[candidate]);
+        if (name.length > 0) return name;
+        name = WQKnownExactNameForIdentifier(candidate);
+        if (name.length > 0) return name;
     }
     return nil;
 }
@@ -523,7 +536,11 @@ BOOL WQSetUserAliases(NSDictionary<NSString *, NSString *> *aliases,
         // until the file signature changes again.
         gAliasCache = [merged copy];
         WQAliasSignature signature = WQAliasSignatureForFile(path);
-        gAliasSignature = signature.valid ? signature : (WQAliasSignature){ NO, 0, 0, 0 };
+        if (signature.valid) {
+            gAliasSignature = signature;
+        } else {
+            gAliasSignature = (WQAliasSignature){ NO, 0, 0, 0 };
+        }
         return YES;
     }
 }
@@ -547,32 +564,43 @@ NSString *WQDisplayNameForIdentifier(NSString *identifier) {
 
     NSString *suffix = WQStripGroupIdentifierPrefix(key);
     if (suffix == nil) {
-        // 3. Exact built-in name.
-        name = WQKnownNameForIdentifier(key);
-        return name.length > 0 ? name : nil;
+        // 3. Exact built-in name. Known exact ids win over any parent fallback.
+        name = WQKnownExactNameForIdentifier(key);
+        if (name.length > 0) return name;
+
+        // 4. Parent fallback for other identifiers: PluginKit / extension ids
+        //    (com.tencent.xin.ShareExtension) and iLoader instance ids
+        //    (com.iosaresearch.wqfilebrowser.534NAW8TFA). At each parent level a
+        //    user alias wins over LaunchServices, which wins over the built-in
+        //    name; known exact ids already won above and bare components such as
+        //    "com" or "apple" are never matched.
+        return WQResolveParentIdentifier(key, aliases);
     }
 
-    // 4. group./systemgroup. identifier: resolve through the stripped suffix,
+    // 5. group./systemgroup. identifier: resolve through the stripped suffix,
     //    preferring a user alias, then LaunchServices, then the built-in table.
     //    All non-user-alias group titles carry a " (Group)" suffix so they are
     //    distinguishable from app data containers with the same name.
     NSString *current = key;
     while ((suffix = WQStripGroupIdentifierPrefix(current)) != nil) {
-        // 4a. User alias for the suffix (exact, then longest parent prefix).
+        // 5a. Exact user alias for the suffix.
         alias = WQTrimmedNonEmptyString(aliases[suffix]);
         if (alias.length > 0) return WQGroupDisplayName(alias);
-        alias = WQLookupLongestParentValue(aliases, suffix);
-        if (alias.length > 0) return WQGroupDisplayName(alias);
 
-        // 4b. LaunchServices for the suffix (exact, then longest parent prefix).
+        // 5b. Exact LaunchServices name for the suffix.
         name = WQLaunchServicesNameForIdentifier(suffix);
         if (name.length > 0) return WQGroupDisplayName(name);
-        name = WQLookupLongestParentValue(gWorkspaceAppNames, suffix);
+
+        // 5c. Exact built-in name: a group-specific entry first, then the
+        //     suffix itself. These win over less specific parent fallbacks.
+        name = WQKnownExactNameForIdentifier(current);
+        if (name.length > 0) return WQGroupDisplayName(name);
+        name = WQKnownExactNameForIdentifier(suffix);
         if (name.length > 0) return WQGroupDisplayName(name);
 
-        // 4c. Built-in name for the exact group id, the suffix, or a known
-        //     parent prefix of the suffix.
-        name = WQKnownNameForIdentifier(current);
+        // 5d. Parent fallbacks for the suffix (user alias > LaunchServices >
+        //     built-in at each dot level, longest parent first, never bare).
+        name = WQResolveParentIdentifier(suffix, aliases);
         if (name.length > 0) return WQGroupDisplayName(name);
 
         current = suffix;
@@ -645,6 +673,20 @@ static void WQAddKeyword(NSMutableArray<NSString *> *keywords,
     if ([seen containsObject:keyword]) return;
     [seen addObject:keyword];
     [keywords addObject:keyword];
+}
+
+// Adds the dot-delimited parents of `identifier` to `keys` (never the
+// identifier itself and never bare top-level components like "com"/"apple").
+// Mirrors the parent fallback in WQDisplayNameForIdentifier().
+static void WQAddParentIdentifierKeys(NSMutableSet<NSString *> *keys, NSString *identifier) {
+    NSString *candidate = identifier;
+    while (candidate.length > 0) {
+        NSRange dot = [candidate rangeOfString:@"." options:NSBackwardsSearch];
+        if (dot.location == NSNotFound || dot.location == 0) break;
+        candidate = [candidate substringToIndex:dot.location];
+        if ([candidate rangeOfString:@"."].location == NSNotFound) break;
+        [keys addObject:candidate];
+    }
 }
 
 NSArray<NSString *> *WQSearchKeywordsForContainer(NSString *path, NSString *identifier) {
@@ -725,18 +767,19 @@ NSArray<NSString *> *WQSearchKeywordsForContainer(NSString *path, NSString *iden
         NSMutableSet<NSString *> *identifierAliasKeys = [NSMutableSet set];
         if (effectiveIdentifier.length > 0) {
             [identifierAliasKeys addObject:effectiveIdentifier];
-            NSString *current = effectiveIdentifier;
-            NSString *suffix = nil;
-            while ((suffix = WQStripGroupIdentifierPrefix(current)) != nil) {
-                [identifierAliasKeys addObject:suffix];
-                NSString *parent = suffix;
-                while (parent.length > 0) {
-                    NSRange dot = [parent rangeOfString:@"." options:NSBackwardsSearch];
-                    if (dot.location == NSNotFound || dot.location == 0) break;
-                    parent = [parent substringToIndex:dot.location];
-                    [identifierAliasKeys addObject:parent];
+            NSString *suffix = WQStripGroupIdentifierPrefix(effectiveIdentifier);
+            if (suffix == nil) {
+                // Non-group identifiers also fall back to parent aliases
+                // (e.g. an alias for com.iosaresearch.wqfilebrowser applies to
+                // its iLoader instance container).
+                WQAddParentIdentifierKeys(identifierAliasKeys, effectiveIdentifier);
+            } else {
+                NSString *current = effectiveIdentifier;
+                while ((suffix = WQStripGroupIdentifierPrefix(current)) != nil) {
+                    [identifierAliasKeys addObject:suffix];
+                    WQAddParentIdentifierKeys(identifierAliasKeys, suffix);
+                    current = suffix;
                 }
-                current = suffix;
             }
         }
 

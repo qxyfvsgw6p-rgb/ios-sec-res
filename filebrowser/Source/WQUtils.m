@@ -146,8 +146,9 @@ NSArray<NSDictionary<NSString *, id> *> *WQListDirectory(NSString *path, NSError
                 (entry->d_name[1] == '\0' || (entry->d_name[1] == '.' && entry->d_name[2] == '\0'))) {
                 continue;
             }
-            NSString *name = [NSString stringWithFileSystemRepresentation:entry->d_name
-                                                                    length:strlen(entry->d_name)];
+            NSString *name = [[NSString alloc] initWithBytes:entry->d_name
+                                                      length:strlen(entry->d_name)
+                                                    encoding:NSUTF8StringEncoding];
             if (name.length > 0) [names addObject:name];
         }
         closedir(dir);

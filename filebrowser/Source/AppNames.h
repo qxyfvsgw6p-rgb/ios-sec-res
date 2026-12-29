@@ -7,8 +7,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// then a built-in Apple/common-app table. A `group.`/`systemgroup.` identifier
 /// resolves through its stripped suffix and is returned as "<Name> (Group)"
 /// unless the exact group identifier has a user alias, in which case the alias
-/// is returned verbatim. Never returns the raw identifier or a UUID; returns nil
-/// when nothing is known.
+/// is returned verbatim. Other identifiers also fall back to their longest
+/// known dot-delimited parent, so extension and iLoader instance ids (e.g.
+/// `com.tencent.xin.ShareExtension`,
+/// `com.iosaresearch.wqfilebrowser.534NAW8TFA`) resolve through their app;
+/// bare top-level components are never matched. Never returns the raw
+/// identifier or a UUID; returns nil when nothing is known.
 NSString * _Nullable WQDisplayNameForIdentifier(NSString * _Nullable identifier);
 
 /// Human-readable label for a specific container path. The path is canonicalized
