@@ -1,4 +1,5 @@
 #import "WQUtils.h"
+#import "WQCore.h"
 #import <dirent.h>
 #import <dispatch/dispatch.h>
 #import <errno.h>
@@ -223,12 +224,14 @@ NSArray<NSDictionary<NSString *, id> *> *WQListDirectory(NSString *path, NSError
 
 BOOL WQIsPathInside(NSString *path, NSString *root) {
     if (path.length == 0 || root.length == 0) return NO;
-    NSString *p = [path stringByStandardizingPath];
-    NSString *r = [root stringByStandardizingPath];
+    // Do NOT use stringByStandardizingPath alone here: on iOS it may strip
+    // "/private" from one side (e.g. a directory root becomes /var/... while a
+    // file under it stays /private/var/...), causing false containment
+    // failures for foreign container file paths. WQCanonicalPath normalizes
+    // /var -> /private/var on both sides and never resolves symlinks.
+    NSString *p = WQCanonicalPath(path);
+    NSString *r = WQCanonicalPath(root);
     if (p.length == 0 || r.length == 0) return NO;
-    while (r.length > 1 && [r hasSuffix:@"/"]) {
-        r = [r substringToIndex:r.length - 1];
-    }
     if ([r isEqualToString:@"/"]) return [p hasPrefix:@"/"];
     if ([p isEqualToString:r]) return YES;
     return [p hasPrefix:[r stringByAppendingString:@"/"]];
