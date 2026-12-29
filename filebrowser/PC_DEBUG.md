@@ -198,7 +198,7 @@ Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8787/api/aliases -Headers @
 - **只监听 127.0.0.1**，不监听局域网；PC 只能通过 USB 的 `usbmux forward` 访问。因为不是局域网 socket，不需要“本地网络”权限，也不需要改 Info.plist/entitlements。
 - **Token 是唯一认证**：任何拿到 Token 且能访问该端口的进程都可以读写已解锁的容器。不要把 Token 贴在公开日志/截图/聊天中；`?token=` 仅供临时 curl，推荐 `X-WQ-Token` 头。
 - **仅用于调试**：调试结束后在“PC 调试接口”页面关闭开关；不需要时不要长期开启。App 进入后台/锁屏会挂起并断开连接。
-- 服务端请求串行处理（同一时间一个请求）；`search --content`、`/api/files`、`/api/index?rebuild=1` 在大设备上可能耗时数十秒到数分钟，期间其他请求会等待。首次索引构建请用 `--timeout` 放宽客户端超时。
+- 服务端请求串行处理（同一时间一个请求）；`search --content`、`/api/files`、`/api/index?rebuild=1` 在大设备上可能耗时数十秒到数分钟，期间其他请求会等待。首次索引构建请用 `--timeout` 放宽客户端超时。本机实测（1632 容器 / 479,929 文件）：首次 `/api/containers` 约 2 分 20 秒（受 27.2 上 fsgetpath 全量 inode 扫描限制），首次 `/api/files` 约 36 秒；别名上传后的 `refreshAliases` 约 2 秒不重扫；`/api/list` 约 10–20 ms。首次构建请保持 App 前台并耐心等待。
 - 409/403 常见原因：目标已存在、父目录不存在、路径不在已知容器根、worse_query 获取 extension 失败（App Group 丢失、系统已修复、目标容器不可达）。403 详情会带 `WQAcquireAccess`/`WQResolveContainerRoot` 的错误文本。
 - 404/401 排查：确认 App 在前台且页面开关为“运行中”；确认 PC 本地 8787 已转发/未被其他程序占用；确认 Token 是当前页面上的（重置后旧 Token 失效）；确认启动的是带 `WQDebugServer` 的新版本 App。
 - 设备侧要求：iPadOS 26–27.2.x + 保留 App Group 的安装（iLoader / AltStore Classic），且 USB 已信任；27.3 上沙盒逃逸已修复，容器访问会失败。

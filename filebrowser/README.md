@@ -54,6 +54,14 @@
 - App 数据容器、System Group、daemon/PlugInKit 容器的发现同时使用 pathleak 和 container manager 的枚举结果，互为补充；容器内 `Library`、`Documents`、`tmp`、`SystemData`、隐藏文件等均递归枚举。
 - 全局搜索的“文件”范围包含所有可达目录与文件（含 `Library`、`Documents`）；会显示总数，并在索引建立过程中提示进度。该索引只读，不修改文件。
 
+### 性能参考（本机实测，iPadOS 27.2，iLoader 安装）
+
+- 可访问容器 **1632** 个（App 数据 303、App Group 156、System Group 33、System 数据 22、内部 daemon 32、PlugInKit 1083、本 App 3 个），首次容器扫描约 **2 分 20 秒**。主要耗时来自 `fsgetpath` inode 扫描：container manager 在 27.2 上只返回本 App 自己的 3 个容器，不做全量枚举；inode 上界约 3300 万，即使并行扫描仍需约 1 分钟（其余系统组所在卷另需约 50 秒）。
+- 全量文件索引 **479,929** 项，构建约 **36 秒**；`filesTruncated=false`（未达到 500,000 上限）。
+- 别名上传后 `refreshAliases` 原地刷新标题/关键词约 **2.3 秒**，不重扫容器/文件；`/api/list` 单目录约 **10–20 ms**；`/api/ping` 约 2 ms。
+- 因此首次打开“搜索 / 索引”、首次 `/api/containers` 或首次 `/api/files` 会较慢（PC 客户端默认超时 600 秒）；索引建好后搜索/容器列表为内存查询。容器/文件数量随设备安装的 App 与系统版本变化。
+- PC 调试接口可通过 USB 使用客户端 `--timeout`；首次索引构建时不要离开 App 前台。
+
 ### 文件操作
 
 - **查看**：文本文件预览、常见图片预览；其它文件显示类型/大小信息。
