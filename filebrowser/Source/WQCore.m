@@ -11,6 +11,7 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <dlfcn.h>
 #import <dispatch/dispatch.h>
+#import <errno.h>
 #import <pthread.h>
 #import <limits.h>
 #import <stdint.h>
@@ -455,6 +456,116 @@ uint64_t WQBaselineInode(void) {
     return inode;
 }
 
+// Container parents that need fsgetpath fallback enumeration. A single parallel
+// inode scan covers all of them; running one full scan per category made the
+// first container list take several minutes on iOS 27.2.
+#define WQ_PATHLEAK_PARENT_COUNT 6
+static NSString * const kPathLeakParents[WQ_PATHLEAK_PARENT_COUNT] = {
+    @"/private/var/mobile/Containers/Data/Application",
+    @"/private/var/mobile/Containers/Shared/AppGroup",
+    @"/private/var/containers/Shared/SystemGroup",
+    @"/private/var/containers/Data/System",
+    @"/private/var/mobile/Containers/Data/InternalDaemon",
+    @"/private/var/mobile/Containers/Data/PluginKitPlugin",
+};
+static char gPathLeakPrefixBuf[WQ_PATHLEAK_PARENT_COUNT][PATH_MAX];
+static size_t gPathLeakPrefixLen[WQ_PATHLEAK_PARENT_COUNT];
+
+static pthread_mutex_t gPathLeakCacheMutex = PTHREAD_MUTEX_INITIALIZER;
+static NSDictionary<NSString *, NSArray<NSString *> *> *gPathLeakCache = nil;
+
+static NSDictionary<NSString *, NSArray<NSString *> *> *WQBuildPathLeakCache(void) {
+    NSTimeInterval started = [NSDate timeIntervalSinceReferenceDate];
+    uint64_t baseline = WQBaselineInode();
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *all = [NSMutableDictionary dictionary];
+    for (size_t i = 0; i < WQ_PATHLEAK_PARENT_COUNT; i++) {
+        all[kPathLeakParents[i]] = [NSMutableArray array];
+    }
+    if (baseline == 0) {
+        WQDebugLog(@"pathleak: no baseline inode");
+        return @{};
+    }
+
+    struct statfs sfs;
+    const char *fsParent = "/private/var/mobile/Containers/Data/Application";
+    if (statfs(fsParent, &sfs) != 0) {
+        WQDebugLog(@"pathleak: statfs failed (%d)", errno);
+        return @{};
+    }
+    fsid_t fsid = sfs.f_fsid;
+    uint64_t maxInode = baseline + 1024;
+    static const uint64_t chunkSize = 65536;
+    size_t tasks = (size_t)((maxInode + chunkSize - 1) / chunkSize);
+    NSLock *mergeLock = [[NSLock alloc] init];
+    for (size_t i = 0; i < WQ_PATHLEAK_PARENT_COUNT; i++) {
+        if (![kPathLeakParents[i] getFileSystemRepresentation:gPathLeakPrefixBuf[i]
+                                                   maxLength:sizeof(gPathLeakPrefixBuf[i])]) {
+            gPathLeakPrefixLen[i] = 0;
+            continue;
+        }
+        gPathLeakPrefixLen[i] = strlen(gPathLeakPrefixBuf[i]);
+    }
+
+    dispatch_apply(tasks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t task) {
+        @autoreleasepool {
+            uint64_t start = 1 + (uint64_t)task * chunkSize;
+            uint64_t end = start + chunkSize - 1;
+            if (end > maxInode) end = maxInode;
+            NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *local = [NSMutableDictionary dictionary];
+            char buffer[PATH_MAX];
+            for (uint64_t inode = start; inode <= end; inode++) {
+                ssize_t length = fsgetpath(buffer, sizeof(buffer), &fsid, inode);
+                if (length <= 0) continue;
+                for (size_t i = 0; i < WQ_PATHLEAK_PARENT_COUNT; i++) {
+                    size_t plen = gPathLeakPrefixLen[i];
+                    if (plen == 0) continue;
+                    if (strncmp(buffer, gPathLeakPrefixBuf[i], plen) != 0) continue;
+                    if (buffer[plen] != '/') continue;
+                    if (strchr(buffer + plen + 1, '/') != NULL) continue;
+                    NSString *path = [[NSString alloc] initWithBytes:buffer
+                                                               length:(NSUInteger)strlen(buffer)
+                                                             encoding:NSUTF8StringEncoding];
+                    if (path.length == 0) continue;
+                    NSMutableArray<NSString *> *list = local[kPathLeakParents[i]];
+                    if (!list) {
+                        list = [NSMutableArray array];
+                        local[kPathLeakParents[i]] = list;
+                    }
+                    [list addObject:path];
+                }
+            }
+            if (local.count == 0) return;
+            [mergeLock lock];
+            for (NSString *parent in local) {
+                [all[parent] addObjectsFromArray:local[parent]];
+            }
+            [mergeLock unlock];
+        }
+    });
+
+    NSMutableDictionary<NSString *, NSArray<NSString *> *> *result = [NSMutableDictionary dictionary];
+    for (NSString *parent in all) {
+        result[parent] = [all[parent] sortedArrayUsingSelector:@selector(compare:)];
+    }
+    NSUInteger total = 0;
+    for (NSString *parent in result) total += result[parent].count;
+    WQDebugLog(@"pathleak cache: %lu paths via %zu parallel tasks in %.2fs",
+               (unsigned long)total, tasks, [NSDate timeIntervalSinceReferenceDate] - started);
+    return [result copy];
+}
+
+static NSArray<NSString *> *WQPathLeakCachedForParent(NSString *parent) {
+    NSString *canonicalParent = WQCanonicalPath(parent);
+    if (canonicalParent.length == 0) return @[];
+    pthread_mutex_lock(&gPathLeakCacheMutex);
+    if (gPathLeakCache == nil) {
+        gPathLeakCache = WQBuildPathLeakCache();
+    }
+    NSDictionary<NSString *, NSArray<NSString *> *> *cache = gPathLeakCache;
+    pthread_mutex_unlock(&gPathLeakCacheMutex);
+    return cache[canonicalParent] ?: @[];
+}
+
 NSArray<NSString *> *WQPathLeak(NSString *parent, uint64_t maxInode) {
     if (parent.length == 0 || maxInode < 1) return nil;
 
@@ -721,20 +832,17 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
     NSTimeInterval scanStart = [NSDate timeIntervalSinceReferenceDate];
     NSMutableOrderedSet<NSString *> *candidates = [NSMutableOrderedSet orderedSet];
     BOOL usedPathleak = NO;
-    uint64_t baseline = 0;
 
     // Container manager enumeration returns every container and its identifier
     // in one pass. pathleak's inode scan is only a fallback for releases where
     // MCM lists just the caller's own containers; running it unconditionally
-    // made a scan take minutes on a well-used device.
+    // made a scan take minutes on a well-used device. The fallback scan is
+    // shared by all container parents and parallelized.
     if (mcmPaths.count < 2) {
-        baseline = WQBaselineInode();
-        if (baseline > 0) {
-            usedPathleak = YES;
-            NSArray<NSString *> *paths = WQPathLeak(parent, baseline + 1024);
-            for (NSString *path in paths ?: @[]) {
-                [candidates addObject:path];
-            }
+        usedPathleak = YES;
+        NSArray<NSString *> *paths = WQPathLeakCachedForParent(parent);
+        for (NSString *path in paths ?: @[]) {
+            [candidates addObject:path];
         }
     }
     for (NSString *path in mcmPaths) {
@@ -742,9 +850,7 @@ NSArray<NSDictionary<NSString *, NSString *> *> *WQScanContainers(
     }
 
     if (candidates.count == 0) {
-        WQSetError(error, WQErrorScanFailed,
-                   baseline == 0 && !usedPathleak ? @"container manager 与 pathleak 都没有找到容器。"
-                                                   : @"pathleak 与 container manager 都没有找到容器。");
+        WQSetError(error, WQErrorScanFailed, @"container manager 与 pathleak 都没有找到容器。");
         return nil;
     }
 
