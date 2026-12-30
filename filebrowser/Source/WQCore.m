@@ -231,6 +231,8 @@ BOOL WQResolveContainerRoot(NSString *path,
             @"/private/var/containers/Data/System",
             @"/private/var/mobile/Containers/Data/InternalDaemon",
             @"/private/var/mobile/Containers/Data/PluginKitPlugin",
+            @"/private/var/containers/Bundle/Application",
+            @"/Applications",
         ];
     });
 
@@ -306,9 +308,17 @@ static WQErrorCode WQErrorCodeForRawCode(int64_t code) {
 static int64_t WQAcquireRaw(NSString *target, NSString *group) {
     if (target.length == 0 || group.length == 0) return -1;
 
-    struct stat targetStat;
-    if (lstat(target.fileSystemRepresentation, &targetStat) != 0) {
-        return -255;
+    // App bundle containers live under /private/var/containers/Bundle/Application.
+    // The bundle container root is the UUID directory (the .app is a child), so
+    // this can be queried as an MCM container just like a data container; the
+    // pre-acquire lstat is not permitted for those roots.
+    BOOL isBundleTarget = [target hasPrefix:@"/private/var/containers/Bundle/Application/"] ||
+                          [target hasPrefix:@"/Applications/"];
+    if (!isBundleTarget) {
+        struct stat targetStat;
+        if (lstat(target.fileSystemRepresentation, &targetStat) != 0) {
+            return -255;
+        }
     }
 
     NSFileManager *fm = [NSFileManager defaultManager];
